@@ -211,23 +211,28 @@ impl OpenRouterProvider {
     ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
         let mut refused = self.refused_reasoning().clone();
         let encoded = self.encode(&plan, &refused)?;
-        let sent_reasoning = encoded.sent_reasoning.clone();
+        let has_reasoning = !encoded.sent_reasoning.is_empty();
         let failure = match self.attempt(&plan, encoded, &event_tx).await {
             Ok(outcome) => return Ok(outcome),
             Err(failure) => failure,
         };
-        if sent_reasoning.is_empty() || !failure.can_be_refused_reasoning() {
+        if !has_reasoning || !failure.can_be_refused_reasoning() {
             return Err(failure.error);
         }
 
-        refused.extend(sent_reasoning.iter().cloned());
+        // All of them, because details that were left out can match the shorter request again.
+        let stored_payloads = plan
+            .replay_attachments
+            .iter()
+            .map(|attachment| attachment.payload_ref.clone());
+        refused.extend(stored_payloads);
         let encoded = self.encode(&plan, &refused)?;
         let outcome = self
             .attempt(&plan, encoded, &event_tx)
             .await
             .map_err(|failure| failure.error)?;
         // Without the reasoning it worked, so later requests leave it out from the start.
-        self.refused_reasoning().extend(sent_reasoning);
+        self.refused_reasoning().extend(refused);
         Ok(outcome)
     }
 
@@ -285,6 +290,7 @@ impl OpenRouterProvider {
             turn_id: plan.turn_id,
             covered_entries: encoded.covered_entries,
             base_projection_digest: encoded.next_projection_digest,
+            prefix_digest: encoded.prefix_digest,
             compatibility_key: encoded.compatibility_key,
             requested_model: encoded.effective_model,
             now_unix_ms: self.clock.now_unix_ms(),

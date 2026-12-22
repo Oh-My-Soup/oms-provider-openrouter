@@ -10,12 +10,13 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
-    ContentBlock, ContentDigest, DeliveryState, ExecutionContextScope, ExecutionOwner,
-    HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId, MessageRole,
-    PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderRequestPlan,
-    ReplayMode, RunId, SecretHandleId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput,
-    ToolResultBlock, TurnId,
+    ApprovalSeverity, ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId,
+    CanonicalMessage, ContentBlock, ContentDigest, DeliveryState, ExecutionContextScope,
+    ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId,
+    MessageRole, MountMode, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderRequestPlan, ReplayMode, RunId, SchedulingClass, SecretHandleId, SessionId,
+    SpeculationClass, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock,
+    TurnId,
 };
 use oms_provider_openrouter::{
     EncodeOptions, FixedClock, OpenRouterConfig, OpenRouterError, OpenRouterProvider,
@@ -248,6 +249,20 @@ fn reasoning_reply(number: u64, model: &str) -> String {
     .collect()
 }
 
+fn read_tool() -> ToolDescriptor {
+    ToolDescriptor {
+        tool_id: "read".to_owned(),
+        description: "Read a file".to_owned(),
+        input_schema_json: json!({"type": "object"}),
+        scheduling_class: SchedulingClass::Read,
+        conflict_footprint: None,
+        approval_severity: ApprovalSeverity::Low,
+        speculation_class: SpeculationClass::None,
+        mount_mode: MountMode::TopLevel,
+        required_capabilities: Vec::new(),
+    }
+}
+
 fn details(number: u64) -> Value {
     json!([
         {
@@ -272,6 +287,15 @@ async fn conversation_with(
     requested: &str,
     answered: [&str; 2],
 ) -> (ProviderRequestPlan, Arc<InMemoryReplayPayloadStore>) {
+    conversation_with_recall(requested, answered, &[]).await
+}
+
+/// Like [`conversation_with`], where the second question has `recall`.
+async fn conversation_with_recall(
+    requested: &str,
+    answered: [&str; 2],
+    recall: &[InjectionReceipt],
+) -> (ProviderRequestPlan, Arc<InMemoryReplayPayloadStore>) {
     let store = Arc::new(InMemoryReplayPayloadStore::new());
     let mut messages = vec![message(1, MessageRole::User, vec![text("question 1")])];
     let mut attachments = Vec::new();
@@ -280,9 +304,15 @@ async fn conversation_with(
         broker.respond(200, &[reasoning_reply(number, model).as_bytes()]);
         let (events, _received) = mpsc::channel(64);
         let reply_id = number * 2;
+        let mut request = plan(reply_id, messages.clone());
+        request.replay_attachments.clone_from(&attachments);
+        if number == 2 {
+            request.rendered_contributions = recall.to_vec();
+        }
         let turn = provider_for(requested, &broker)
+            .with_contribution_resolver(resolver(recall))
             .with_replay_store(Arc::clone(&store) as Arc<dyn ReplayPayloadStore>)
-            .stream_turn_typed(plan(reply_id, messages.clone()), events)
+            .stream_turn_typed(request, events)
             .await
             .unwrap();
         attachments.extend(turn.replay_attachments);
@@ -695,10 +725,16 @@ async fn reasoning_behind_a_router_goes_back_to_the_model_that_answered_last() {
         assert_eq!(messages[1]["reasoning_details"], details(1));
         assert_eq!(messages[3]["reasoning_details"], details(2));
 
-        let (request, store) = conversation_with(router, ["openai/gpt-5", claude]).await;
+        let (request, store) = conversation_with(router, [claude, "openai/gpt-5"]).await;
         let messages = encode(router, &request, &store);
         assert!(messages[1].get("reasoning_details").is_none());
         assert_eq!(messages[3]["reasoning_details"], details(2));
+
+        // Claude answered after the details of the other model, which are not sent any more.
+        let (request, store) = conversation_with(router, ["openai/gpt-5", claude]).await;
+        let messages = encode(router, &request, &store);
+        assert!(messages[1].get("reasoning_details").is_none());
+        assert!(messages[3].get("reasoning_details").is_none());
     }
 }
 
@@ -726,4 +762,94 @@ fn an_invented_id_of_an_old_ollama_session_is_replaced_in_call_and_result() {
     let messages = &encoded.body["messages"];
     assert_eq!(messages[1]["tool_calls"][0]["id"], "oms_call_9");
     assert_eq!(messages[2]["tool_call_id"], "oms_call_9");
+}
+
+#[tokio::test]
+async fn claude_reasoning_is_left_out_after_other_content_than_it_was_made_with() {
+    let claude = "anthropic/claude-sonnet-4";
+    let recall = [receipt(
+        "recall",
+        PromptRegion::TurnLocalRecall,
+        DeliveryState::Frozen,
+    )];
+    let (mut request, store) = conversation_with_recall(claude, [claude, claude], &recall).await;
+
+    // The next run no longer has the recall that the second reply was made with.
+    let messages = encode(claude, &request, &store);
+    assert_eq!(messages[1]["reasoning_details"], details(1));
+    assert_eq!(messages[3]["content"], "answer 2");
+    assert!(messages[3].get("reasoning_details").is_none());
+
+    // During the run it stays in place.
+    let mut same_run = request.clone();
+    same_run.messages.truncate(4);
+    same_run.rendered_contributions = recall.to_vec();
+    let resolver = resolver(&recall);
+    let options = EncodeOptions::new(1)
+        .with_replay_store(store.as_ref())
+        .with_contribution_resolver(resolver.as_ref());
+    let encoded =
+        encode_openrouter_request_with_options(&config(claude), &same_run, &options).unwrap();
+    assert_eq!(encoded.body["messages"][2]["content"], "recall");
+    assert_eq!(encoded.body["messages"][4]["reasoning_details"], details(2));
+
+    // Cache breakpoints move and do not count, but changed instructions do.
+    let options = EncodeOptions::new(1).with_replay_store(store.as_ref());
+    let cached = config(claude).with_anthropic_cache_control(true);
+    let encoded = encode_openrouter_request_with_options(&cached, &request, &options).unwrap();
+    assert_eq!(encoded.sent_reasoning.len(), 1);
+    let instructed = config(claude).with_instructions_override("new rules");
+    let encoded = encode_openrouter_request_with_options(&instructed, &request, &options).unwrap();
+    assert_eq!(encoded.sent_reasoning, []);
+
+    request.tools = vec![read_tool()];
+    let messages = encode(claude, &request, &store);
+    assert!(messages[1].get("reasoning_details").is_none());
+}
+
+#[tokio::test]
+async fn reasoning_that_is_not_tied_to_its_request_survives_a_recall() {
+    let model = "openai/gpt-5";
+    let recall = [receipt(
+        "recall",
+        PromptRegion::TurnLocalRecall,
+        DeliveryState::Frozen,
+    )];
+    let (request, store) = conversation_with_recall(model, [model, model], &recall).await;
+    let messages = encode(model, &request, &store);
+    assert_eq!(messages[1]["reasoning_details"], details(1));
+    assert_eq!(messages[3]["reasoning_details"], details(2));
+}
+
+#[tokio::test]
+async fn the_second_request_has_no_reasoning_at_all() {
+    let claude = "anthropic/claude-sonnet-4";
+    let (mut request, store) = conversation(claude).await;
+    // The second reply was made without the details of the first one, so they are not sent
+    // together, but would match once the first ones are gone.
+    let alone = {
+        let second_turn = plan(4, request.messages[..3].to_vec());
+        let broker = Arc::new(ScriptedBroker::default());
+        broker.respond(200, &[reasoning_reply(2, claude).as_bytes()]);
+        let (events, _received) = mpsc::channel(64);
+        let turn = provider(&broker)
+            .with_replay_store(Arc::clone(&store) as Arc<dyn ReplayPayloadStore>)
+            .stream_turn_typed(second_turn, events)
+            .await
+            .unwrap();
+        turn.replay_attachments
+    };
+    request.replay_attachments.truncate(1);
+    request.replay_attachments.extend(alone);
+
+    let broker = Arc::new(ScriptedBroker::default());
+    broker.respond(400, &[REFUSED]);
+    broker.respond(200, &[REPLY.as_bytes()]);
+    let (events, _received) = mpsc::channel(32);
+    provider(&broker)
+        .with_replay_store(store as Arc<dyn ReplayPayloadStore>)
+        .stream_turn_typed(request, events)
+        .await
+        .unwrap();
+    assert_eq!(details_per_request(&broker), [1, 0]);
 }

@@ -3,32 +3,59 @@
 use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CanonicalMessage, MessageRole, ProviderRequestPlan, ReplayCompatibilityKey,
-    ReplayMode, TurnId,
+    BlobRef, CanonicalMessage, ContentDigest, MessageRole, ProviderRequestPlan,
+    ReplayCompatibilityKey, ReplayMode, TurnId,
 };
 use oms_provider_support::{ReplayPayloadStore, load_verified_payload};
 use serde_json::Value;
 
+use super::prefix::PrefixDigest;
 use crate::{config::PROVIDER_MODULE_ID, error::OpenRouterError, parse::OpenRouterReplayPayload};
 
 /// `reasoning_details` that a request sends back.
-#[derive(Default)]
 pub(super) struct StoredReasoning {
     replies: HashMap<usize, StoredReply>,
+    prefix: PrefixDigest,
+    sent: Vec<BlobRef>,
 }
 
 struct StoredReply {
     payload_ref: BlobRef,
     details: Vec<Value>,
     response_family: Option<String>,
+    prefix_digest: Option<ContentDigest>,
 }
 
 impl StoredReasoning {
-    /// Take the details of the assistant message at `index`, and add their payload to `sent`.
-    pub(super) fn take(&mut self, index: usize, sent: &mut Vec<BlobRef>) -> Option<Vec<Value>> {
-        let reply = self.replies.remove(&index)?;
-        sent.push(reply.payload_ref);
-        Some(reply.details)
+    /// Take the details of the assistant message at `index`, which follows `messages_before` in
+    /// the request.
+    ///
+    /// Details that are only valid after the request they answered are left out when the request
+    /// has other content before them now.
+    pub(super) fn take(
+        &mut self,
+        index: usize,
+        messages_before: &[Value],
+    ) -> Result<Option<Vec<Value>>, OpenRouterError> {
+        let Some(reply) = self.replies.remove(&index) else {
+            return Ok(None);
+        };
+        if let Some(expected) = &reply.prefix_digest {
+            if self.prefix.add_messages(messages_before)? != expected {
+                return Ok(None);
+            }
+        }
+        self.sent.push(reply.payload_ref);
+        Ok(Some(reply.details))
+    }
+
+    /// Digest of the whole request with `messages`, and the payloads that it contains.
+    pub(super) fn finish(
+        mut self,
+        messages: &[Value],
+    ) -> Result<(ContentDigest, Vec<BlobRef>), OpenRouterError> {
+        let digest = self.prefix.add_messages(messages)?.clone();
+        Ok((digest, self.sent))
     }
 }
 
@@ -43,8 +70,13 @@ pub(super) fn find_reasoning_details(
     compatibility_key: &ReplayCompatibilityKey,
     replay_store: Option<&dyn ReplayPayloadStore>,
     refused: Option<&HashSet<BlobRef>>,
+    prefix: PrefixDigest,
 ) -> Result<StoredReasoning, OpenRouterError> {
-    let mut stored = StoredReasoning::default();
+    let mut stored = StoredReasoning {
+        replies: HashMap::new(),
+        prefix,
+        sent: Vec::new(),
+    };
     let Some(store) = replay_store else {
         return Ok(stored);
     };
@@ -70,6 +102,7 @@ pub(super) fn find_reasoning_details(
                     payload_ref: attachment.payload_ref.clone(),
                     details: payload.reasoning_details,
                     response_family: payload.response_family,
+                    prefix_digest: payload.prefix_digest,
                 },
             );
         }

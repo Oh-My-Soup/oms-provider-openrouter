@@ -31,6 +31,8 @@ pub struct ParseContext {
     pub turn_id: TurnId,
     pub covered_entries: Vec<u64>,
     pub base_projection_digest: ContentDigest,
+    /// Digest of the encoded tools and messages of the request.
+    pub prefix_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
     /// Model slug of the request.
     pub requested_model: String,
@@ -68,6 +70,9 @@ pub struct OpenRouterReplayPayload {
     /// Family of the model that answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_family: Option<String>,
+    /// Digest of the request, when the reasoning is only valid after exactly that content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_digest: Option<ContentDigest>,
     pub correlations: Vec<OpenRouterCallCorrelation>,
 }
 

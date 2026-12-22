@@ -19,13 +19,14 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::reasoning_replay::StoredReasoning;
+use self::{prefix::PrefixDigest, reasoning_replay::StoredReasoning};
 use crate::{
     config::OpenRouterConfig,
     error::{MalformedCorrelationKind, OpenRouterError},
     model_rules::is_anthropic_model,
 };
 
+mod prefix;
 mod reasoning_replay;
 
 /// Options controlling `OpenRouter` request encoding.
@@ -94,6 +95,8 @@ pub struct EncodedOpenRouterRequest {
     pub anthropic_cache_control_applied: bool,
     /// Payloads whose `reasoning_details` are in the request.
     pub sent_reasoning: Vec<BlobRef>,
+    /// Digest of the encoded tools and messages, without cache breakpoints.
+    pub prefix_digest: ContentDigest,
 }
 
 /// Resolve the effective `OpenRouter` model slug (`plan.model` falls back to `config.model`).
@@ -241,22 +244,24 @@ pub fn encode_openrouter_request_with_options(
     // `developer` has the authority of `system` for some models, so memory has the `user` role.
     wire_messages.extend(contributions.prefix.iter().map(|text| user_message(text)));
 
+    let tools: Vec<Value> = plan.tools.iter().map(encode_tool_descriptor).collect();
     let mut reasoning = reasoning_replay::find_reasoning_details(
         plan,
         &compat_key,
         options.replay_store,
         options.refused_reasoning,
+        PrefixDigest::new(&tools)?,
     )?;
-    let mut sent_reasoning = Vec::new();
     encode_message_slice(
         &plan.messages,
         &contributions.turn_local,
         config.strip_thinking_history,
         &mut reasoning,
-        &mut sent_reasoning,
         &call_id_by_logical,
         &mut wire_messages,
     )?;
+
+    let (prefix_digest, sent_reasoning) = reasoning.finish(&wire_messages)?;
 
     let mut anthropic_cache_control_applied = false;
     if config.enable_anthropic_cache_control && is_anthropic_model(&model) {
@@ -315,9 +320,8 @@ pub fn encode_openrouter_request_with_options(
 
     encode_openrouter_reasoning_field(config, &mut body);
 
-    if !plan.tools.is_empty() {
-        let encoded_tools: Vec<Value> = plan.tools.iter().map(encode_tool_descriptor).collect();
-        body.insert("tools".to_owned(), Value::Array(encoded_tools));
+    if !tools.is_empty() {
+        body.insert("tools".to_owned(), Value::Array(tools));
     }
 
     let headers = build_openrouter_headers(config, plan);
@@ -331,6 +335,7 @@ pub fn encode_openrouter_request_with_options(
         effective_model: model,
         anthropic_cache_control_applied,
         sent_reasoning,
+        prefix_digest,
     })
 }
 
@@ -460,7 +465,6 @@ fn encode_message_slice(
     turn_local: &[String],
     strip_thinking_history: bool,
     reasoning: &mut StoredReasoning,
-    sent_reasoning: &mut Vec<BlobRef>,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenRouterError> {
@@ -619,7 +623,7 @@ fn encode_message_slice(
                     // Upstream APIs reject reasoning without the output that followed it.
                     let has_output = !joined_text.is_empty() || !encoded_tool_calls.is_empty();
                     let details = if has_output {
-                        reasoning.take(idx, sent_reasoning)
+                        reasoning.take(idx, out_messages)?
                     } else {
                         None
                     };

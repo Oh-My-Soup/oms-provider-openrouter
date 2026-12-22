@@ -17,20 +17,25 @@ pub enum ReasoningScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelCapabilities {
     pub reasoning_scope: ReasoningScope,
+    /// Reasoning is only valid after exactly the tools and messages that it was made with.
+    pub reasoning_needs_same_prefix: bool,
     /// The model reads Anthropic `cache_control` breakpoints.
     pub anthropic_cache_control: bool,
 }
 
 const ANTHROPIC: ModelCapabilities = ModelCapabilities {
     reasoning_scope: ReasoningScope::Shared("anthropic"),
+    reasoning_needs_same_prefix: true,
     anthropic_cache_control: true,
 };
 const ROUTER: ModelCapabilities = ModelCapabilities {
     reasoning_scope: ReasoningScope::Router,
+    reasoning_needs_same_prefix: false,
     anthropic_cache_control: false,
 };
 const OTHER: ModelCapabilities = ModelCapabilities {
     reasoning_scope: ReasoningScope::Model,
+    reasoning_needs_same_prefix: false,
     anthropic_cache_control: false,
 };
 

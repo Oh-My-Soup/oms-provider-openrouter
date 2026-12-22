@@ -22,7 +22,7 @@ use super::{
 use crate::{
     config::PROVIDER_MODULE_ID,
     error::{MalformedCorrelationKind, OpenRouterError},
-    model_rules::{accepts_reasoning_of, model_family},
+    model_rules::{accepts_reasoning_of, model_capabilities, model_family},
 };
 
 pub(super) async fn finalize_openrouter_turn(
@@ -361,6 +361,9 @@ fn build_replay_attachments(
         native_finish_reason,
         reasoning_details,
         response_family: response_model.map(model_family),
+        prefix_digest: model_capabilities(response_model.unwrap_or(&ctx.requested_model))
+            .reasoning_needs_same_prefix
+            .then(|| ctx.prefix_digest.clone()),
         correlations,
     };
 
