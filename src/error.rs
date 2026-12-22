@@ -3,7 +3,9 @@
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::call_correlation::MalformedCorrelationKind;
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, SseUtf8Error,
+    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
+    ResponseFrameError, SseUtf8Error, UnresolvedContribution, WireCallIdConflict,
+    scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -58,6 +60,14 @@ pub enum OpenRouterError {
     #[error("malformed OpenRouter response payload: {0}")]
     MalformedResponse(String),
 
+    /// A prompt contribution of the plan has no stored text.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// A stored replay payload was changed.
+    #[error("replay payload integrity error: {0}")]
+    ReplayIntegrity(#[from] ReplayDigestMismatch),
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -91,6 +101,26 @@ impl From<LogicalCallIdsExhausted> for OpenRouterError {
 impl From<SseUtf8Error> for OpenRouterError {
     fn from(error: SseUtf8Error) -> Self {
         Self::MalformedResponse(error.to_string())
+    }
+}
+
+impl From<WireCallIdConflict> for OpenRouterError {
+    fn from(conflict: WireCallIdConflict) -> Self {
+        Self::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            logical_call_ids: vec![conflict.logical_call_id],
+            native_call_id: Some(scrub_error_label(conflict.call_id.as_str())),
+            detail: conflict.to_string(),
+        }
+    }
+}
+
+impl From<ResponseFrameError> for OpenRouterError {
+    fn from(error: ResponseFrameError) -> Self {
+        match error {
+            ResponseFrameError::Transport(error) => Self::Broker(error),
+            ResponseFrameError::Utf8(error) => error.into(),
+        }
     }
 }
 

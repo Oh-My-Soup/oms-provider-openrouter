@@ -15,6 +15,14 @@ Select it with `--provider openrouter`. The default model is `anthropic/claude-s
 | `OPENROUTER_API_KEY` | API key (required) |
 | `OPENROUTER_BASE_URL` | Optional. Replaces `https://openrouter.ai` |
 
+## Behavior
+
+- Replies are streamed as they arrive. `timeout_ms` limits the time without new data.
+- `reasoning_details` are stored with the session and sent back unchanged to the same endpoint, account and model. Claude models share them. Reasoning from a fallback model is not sent back. Behind a router such as `openrouter/auto`, only the reasoning of the model that answered last is sent.
+- If a request with `reasoning_details` is refused with status 400 or 404, it is sent once more without them.
+- A session can continue after a switch from a provider without call IDs. Its calls get an ID of the form `oms_call_<n>` in the request only.
+- Memory is sent as user messages. Recall for the current turn is placed before the last user message, so that the prompt cache of the older history stays valid. Only system instructions have the system role.
+
 ## Permissions
 
 - Network: `https://openrouter.ai`

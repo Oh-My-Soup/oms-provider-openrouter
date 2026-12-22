@@ -780,6 +780,7 @@ async fn b4_duplicate_and_empty_native_call_ids_rejected_fail_closed() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"b4-test"),
         compatibility_key: config.compatibility_key(),
+        requested_model: "openai/gpt-4o".to_owned(),
         now_unix_ms: 1_700_200_000_000,
     };
     let id_alloc = LogicalCallIdAllocator::default();
@@ -969,6 +970,7 @@ async fn multibyte_utf8_split_across_sse_chunks_and_inline_think_tags() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"utf8-test"),
         compatibility_key: config.compatibility_key(),
+        requested_model: "openai/gpt-4o".to_owned(),
         now_unix_ms: 1_700_200_000_000,
     };
     let id_alloc = LogicalCallIdAllocator::default();
@@ -1187,6 +1189,7 @@ fn parse_ctx() -> ParseContext {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"parser-tests"),
         compatibility_key: canned_config().compatibility_key(),
+        requested_model: "openai/gpt-4o".to_owned(),
         now_unix_ms: 1_700_200_000_000,
     }
 }

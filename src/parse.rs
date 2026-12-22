@@ -18,6 +18,7 @@ mod delta;
 mod finish;
 mod stream;
 
+pub(crate) use stream::{OpenRouterFrameParser, parse_openrouter_body_with_store};
 pub use stream::{
     parse_openrouter_body, parse_openrouter_inline_cost, parse_openrouter_sse_chunks,
     parse_openrouter_stream, parse_openrouter_stream_with_callback,
@@ -31,6 +32,8 @@ pub struct ParseContext {
     pub covered_entries: Vec<u64>,
     pub base_projection_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
+    /// Model slug of the request.
+    pub requested_model: String,
     pub now_unix_ms: u64,
 }
 
@@ -62,6 +65,9 @@ pub struct OpenRouterReplayPayload {
     pub native_finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_details: Vec<Value>,
+    /// Family of the model that answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_family: Option<String>,
     pub correlations: Vec<OpenRouterCallCorrelation>,
 }
 

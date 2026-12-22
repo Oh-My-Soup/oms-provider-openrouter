@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, ModuleId, PROVIDER_ATTACHMENT_VERSION,
+    ContentBlock, ContentDigest, ExecutionOwner, ModuleId, PROVIDER_ATTACHMENT_VERSION,
     ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
     ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
-    ThinkingCallback,
+    ReplayPayloadStore, ThinkingCallback,
     call_correlation::{NativeCall, NativeCallIdFault, check_native_call_ids},
-    scrub_error_label,
+    scrub_error_label, store_verified_payload,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -22,6 +22,7 @@ use super::{
 use crate::{
     config::PROVIDER_MODULE_ID,
     error::{MalformedCorrelationKind, OpenRouterError},
+    model_rules::{accepts_reasoning_of, model_family},
 };
 
 pub(super) async fn finalize_openrouter_turn(
@@ -29,6 +30,7 @@ pub(super) async fn finalize_openrouter_turn(
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
     let flushed = acc.think_splitter.finish();
     if !flushed.thinking_delta.is_empty() {
@@ -200,7 +202,9 @@ pub(super) async fn finalize_openrouter_turn(
         acc.inline_cost_usd,
         acc.native_finish_reason.clone(),
         acc.reasoning_details,
+        acc.response_model.as_deref(),
         &tool_calls,
+        replay_store,
     )?;
     for att in &replay_attachments {
         send_event(
@@ -300,7 +304,9 @@ fn build_replay_attachments(
     inline_cost_usd: Option<f64>,
     native_finish_reason: Option<String>,
     reasoning_details: Vec<Value>,
+    response_model: Option<&str>,
     tool_calls: &[ToolCallSpec],
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<(Vec<ReplayAttachment>, Option<OpenRouterReplayPayload>), OpenRouterError> {
     let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
     let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
@@ -334,6 +340,15 @@ fn build_replay_attachments(
         return Ok((Vec::new(), None));
     }
 
+    // After a fallback to another model, the reasoning state is kept as metadata and not replayed.
+    let can_be_replayed =
+        response_model.is_none_or(|model| accepts_reasoning_of(&ctx.requested_model, model));
+    let replay_mode = if !reasoning_details.is_empty() && can_be_replayed {
+        ReplayMode::SignedBlock
+    } else {
+        ReplayMode::CorrelationMetadata
+    };
+
     let payload = OpenRouterReplayPayload {
         response_id: response_id.map(ToOwned::to_owned),
         turn_id: ctx.turn_id,
@@ -345,13 +360,13 @@ fn build_replay_attachments(
         inline_cost_usd,
         native_finish_reason,
         reasoning_details,
+        response_family: response_model.map(model_family),
         correlations,
     };
 
     let bytes =
         serde_json::to_vec(&payload).map_err(|error| OpenRouterError::Json(error.to_string()))?;
-    let digest = ContentDigest::sha256_of(&bytes);
-    let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
+    let payload_ref = store_verified_payload(replay_store, bytes)?;
 
     let scope = format!("turn:{}:openrouter_metadata", ctx.turn_id.as_u64());
     let attachment = ReplayAttachment {
@@ -362,7 +377,7 @@ fn build_replay_attachments(
         base_projection_digest: ctx.base_projection_digest.clone(),
         compatibility_key: ctx.compatibility_key.clone(),
         payload_ref,
-        replay_mode: ReplayMode::CorrelationMetadata,
+        replay_mode,
     };
 
     Ok((vec![attachment], Some(payload)))

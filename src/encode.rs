@@ -6,28 +6,37 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oms_contracts::{
-    CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
-    MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec,
-    ToolDescriptor, ToolResultBlock,
+    BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
+    LogicalCallId, MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    ToolCallSpec, ToolDescriptor, ToolResultBlock,
 };
 pub use oms_provider_support::encode_tool_outcome;
 use oms_provider_support::{
-    collect_contributions, extract_host_call_order, join_instructions, order_tool_results,
-    scrub_error_label, strip_leading_think_tags,
+    ReplayPayloadStore, extract_host_call_order, full_history_call_ids, join_instructions,
+    order_tool_results, resolve_request_contributions, scrub_error_label, strip_leading_think_tags,
+    turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
+use self::reasoning_replay::StoredReasoning;
 use crate::{
     config::OpenRouterConfig,
     error::{MalformedCorrelationKind, OpenRouterError},
+    model_rules::is_anthropic_model,
 };
+
+mod reasoning_replay;
 
 /// Options controlling `OpenRouter` request encoding.
 pub struct EncodeOptions<'a> {
     pub now_unix_ms: u64,
     pub expected_connection_epoch: Option<ConnectionEpoch>,
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
+    /// Store with the `reasoning_details` of earlier replies.
+    pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    /// Payloads with `reasoning_details` that must not be sent.
+    pub refused_reasoning: Option<&'a HashSet<BlobRef>>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -36,6 +45,8 @@ impl<'a> EncodeOptions<'a> {
             now_unix_ms,
             expected_connection_epoch: None,
             contribution_resolver: None,
+            replay_store: None,
+            refused_reasoning: None,
         }
     }
 
@@ -49,6 +60,16 @@ impl<'a> EncodeOptions<'a> {
         resolver: &'a dyn ContributionResolver,
     ) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
+        self.replay_store = Some(store);
+        self
+    }
+
+    pub const fn with_refused_reasoning(mut self, refused: &'a HashSet<BlobRef>) -> Self {
+        self.refused_reasoning = Some(refused);
         self
     }
 }
@@ -71,6 +92,8 @@ pub struct EncodedOpenRouterRequest {
     pub effective_model: String,
     /// Whether Anthropic ephemeral `cache_control` breakpoints were injected.
     pub anthropic_cache_control_applied: bool,
+    /// Payloads whose `reasoning_details` are in the request.
+    pub sent_reasoning: Vec<BlobRef>,
 }
 
 /// Resolve the effective `OpenRouter` model slug (`plan.model` falls back to `config.model`).
@@ -81,13 +104,6 @@ pub fn effective_model<'a>(config: &'a OpenRouterConfig, plan: &'a ProviderReque
     } else {
         plan_model
     }
-}
-
-/// Returns `true` when `model` routes to an Anthropic Claude model through `OpenRouter`
-/// (e.g. `anthropic/claude-3.5-sonnet`, `anthropic/claude-opus-4:beta`, `claude-3-7-sonnet`).
-pub fn is_anthropic_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    lower.starts_with("anthropic/") || lower.starts_with("claude-")
 }
 
 /// Map a canonical [`ToolDescriptor`] to an OpenAI/OpenRouter function tool definition.
@@ -153,7 +169,7 @@ pub fn compute_projection_digest(
     oms_provider_support::compute_projection_digest(
         plan,
         covered_entries,
-        &config.compatibility_key(),
+        &config.compatibility_key_for_model(effective_model(config, plan)),
         [
             ("authorization_domain", json!(plan.authorization_domain)),
             ("model", json!(effective_model(config, plan))),
@@ -187,24 +203,13 @@ pub fn encode_openrouter_request_with_options(
 ) -> Result<EncodedOpenRouterRequest, OpenRouterError> {
     config.validate()?;
 
-    let compat_key = config.compatibility_key();
     let model = effective_model(config, plan).to_owned();
+    let compat_key = config.compatibility_key_for_model(&model);
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
-    // Build global lookup of host-owned LogicalCallId -> ProviderCallId across canonical history.
-    let mut call_id_by_logical: HashMap<LogicalCallId, ProviderCallId> = HashMap::new();
-    for msg in &plan.messages {
-        for block in &msg.content {
-            if let ContentBlock::ToolCall(spec) = block {
-                if spec.execution_owner == ExecutionOwner::Host {
-                    if let Some(ref native_id) = spec.provider_call_id {
-                        call_id_by_logical.insert(spec.logical_call_id, native_id.clone());
-                    }
-                }
-            }
-        }
-    }
+    // Calls of providers without native IDs get an ID for this request only.
+    let call_id_by_logical = full_history_call_ids(&plan.messages)?;
 
     // Collect embedded injection IDs so frozen contributions are never duplicated.
     let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
@@ -214,18 +219,18 @@ pub fn encode_openrouter_request_with_options(
         }
     }
 
-    let (system_contributions, developer_contributions) = collect_contributions(
+    let contributions = resolve_request_contributions(
         plan,
         &embedded_injection_ids,
         options.contribution_resolver,
-        false,
-    );
+        None,
+    )?;
 
     let mut wire_messages: Vec<Value> = Vec::new();
 
     if let Some(instr) = join_instructions(
         config.instructions_override.as_deref(),
-        &system_contributions,
+        &contributions.system,
     ) {
         wire_messages.push(json!({
             "role": "system",
@@ -233,18 +238,22 @@ pub fn encode_openrouter_request_with_options(
         }));
     }
 
-    for contribution_text in developer_contributions {
-        if !contribution_text.is_empty() {
-            wire_messages.push(json!({
-                "role": "system",
-                "content": contribution_text,
-            }));
-        }
-    }
+    // `developer` has the authority of `system` for some models, so memory has the `user` role.
+    wire_messages.extend(contributions.prefix.iter().map(|text| user_message(text)));
 
+    let mut reasoning = reasoning_replay::find_reasoning_details(
+        plan,
+        &compat_key,
+        options.replay_store,
+        options.refused_reasoning,
+    )?;
+    let mut sent_reasoning = Vec::new();
     encode_message_slice(
         &plan.messages,
+        &contributions.turn_local,
         config.strip_thinking_history,
+        &mut reasoning,
+        &mut sent_reasoning,
         &call_id_by_logical,
         &mut wire_messages,
     )?;
@@ -321,6 +330,7 @@ pub fn encode_openrouter_request_with_options(
         compatibility_key: compat_key,
         effective_model: model,
         anthropic_cache_control_applied,
+        sent_reasoning,
     })
 }
 
@@ -437,16 +447,32 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
     }
 }
 
+fn user_message(text: &str) -> Value {
+    json!({
+        "role": "user",
+        "content": text,
+    })
+}
+
+/// Encode the history, with the `turn_local` contributions next to the last user message.
 fn encode_message_slice(
     messages: &[CanonicalMessage],
+    turn_local: &[String],
     strip_thinking_history: bool,
+    reasoning: &mut StoredReasoning,
+    sent_reasoning: &mut Vec<BlobRef>,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenRouterError> {
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     let mut idx = 0;
+    let turn_local_index = turn_local_position(messages);
+    let mut turn_local = turn_local.iter().map(|text| user_message(text));
 
     while let Some(msg) = messages.get(idx) {
+        if idx == turn_local_index {
+            out_messages.extend(&mut turn_local);
+        }
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 let role_str = if msg.role == MessageRole::User {
@@ -557,9 +583,9 @@ fn encode_message_slice(
 
                 let mut encoded_tool_calls: Vec<Value> = Vec::with_capacity(function_calls.len());
                 for spec in function_calls {
-                    let native_call_id = spec
-                        .provider_call_id
-                        .as_ref()
+                    let native_call_id = call_id_by_logical
+                        .get(&spec.logical_call_id)
+                        .or(spec.provider_call_id.as_ref())
                         .map(|id| id.as_str().trim())
                         .filter(|id| !id.is_empty())
                         .ok_or_else(|| OpenRouterError::MalformedNativeCorrelation {
@@ -590,6 +616,13 @@ fn encode_message_slice(
                     || !encoded_tool_calls.is_empty()
                     || !reasoning_segments.is_empty()
                 {
+                    // Upstream APIs reject reasoning without the output that followed it.
+                    let has_output = !joined_text.is_empty() || !encoded_tool_calls.is_empty();
+                    let details = if has_output {
+                        reasoning.take(idx, sent_reasoning)
+                    } else {
+                        None
+                    };
                     let mut asst_obj = Map::new();
                     asst_obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
                     if joined_text.is_empty() && !encoded_tool_calls.is_empty() {
@@ -597,7 +630,10 @@ fn encode_message_slice(
                     } else {
                         asst_obj.insert("content".to_owned(), Value::String(joined_text));
                     }
-                    if !reasoning_segments.is_empty() {
+                    // The details hold the same reasoning, with its signatures.
+                    if let Some(details) = details {
+                        asst_obj.insert("reasoning_details".to_owned(), Value::Array(details));
+                    } else if !reasoning_segments.is_empty() {
                         asst_obj.insert(
                             "reasoning".to_owned(),
                             Value::String(reasoning_segments.join("\n")),
@@ -635,6 +671,8 @@ fn encode_message_slice(
             }
         }
     }
+    // Without a user message they come last.
+    out_messages.extend(turn_local);
 
     Ok(())
 }

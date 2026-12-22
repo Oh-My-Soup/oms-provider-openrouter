@@ -14,7 +14,7 @@ pub use oms_sdk::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::error::OpenRouterError;
+use crate::{error::OpenRouterError, model_rules::model_family};
 
 /// Stable provider identifier returned by [`oms_sdk::Provider::provider_id`].
 pub const PROVIDER_ID: &str = "openrouter";
@@ -284,7 +284,8 @@ pub struct OpenRouterConfig {
     /// Strip historical thinking blocks when replaying prior assistant turns (default `true`).
     #[serde(default = "default_true")]
     pub strip_thinking_history: bool,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Compatibility class scoped into [`ReplayCompatibilityKey`], together with the model
+    /// family.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -555,12 +556,17 @@ impl OpenRouterConfig {
 
     /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for_model(&self.model)
+    }
+
+    /// Like [`Self::compatibility_key`], for a request to `model` instead of the configured model.
+    pub fn compatibility_key_for_model(&self, model: &str) -> ReplayCompatibilityKey {
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: OPENROUTER_API_FAMILY.to_owned(),
             endpoint: self.endpoint_url.clone(),
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}:{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
         }
     }

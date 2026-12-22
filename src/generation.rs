@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use oms_contracts::HttpBrokerRequest;
+use oms_contracts::{CredentialScope, HttpBrokerRequest};
 use oms_provider_support::scrub_error_label;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    config::{EpochSnapshot, OpenRouterConfig},
+    config::{EpochSnapshot, OpenRouterConfig, PROVIDER_MODULE_ID},
     error::{ERROR_FORMAT, OpenRouterError},
 };
 
@@ -117,6 +117,10 @@ pub fn build_generation_stats_request(
         secret_handle: Some(config.secret_handle.clone()),
         credential_header: Some("authorization".to_owned()),
         credential_prefix: Some("Bearer ".to_owned()),
+        credential_scope: Some(CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: config.account_affinity.clone(),
+        }),
         redirect_policy: config.redirect_policy.clone(),
         timeout_ms: config.timeout_ms,
         lease_epoch: epochs.lease_epoch,

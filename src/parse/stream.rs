@@ -4,7 +4,8 @@ use std::{collections::BTreeMap, iter};
 
 use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
 use oms_provider_support::{
-    SseDecoder, ThinkTagStreamSplitter, ThinkingCallback, parse_chat_token_usage,
+    ReplayPayloadStore, SseDecoder, SseFrame, ThinkTagStreamSplitter, ThinkingCallback,
+    parse_chat_token_usage,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -30,6 +31,8 @@ pub(super) struct PendingToolCall {
 pub(super) struct OpenRouterStreamAccumulator {
     acknowledged: bool,
     pub(super) response_id: Option<String>,
+    /// Model that answered, which is another one than requested after a fallback.
+    pub(super) response_model: Option<String>,
     pub(super) upstream_provider: Option<String>,
     pub(super) finish_reason_raw: Option<String>,
     pub(super) native_finish_reason: Option<String>,
@@ -60,8 +63,7 @@ where
     I: IntoIterator<Item = &'a [u8]>,
 {
     let mut decoder = SseDecoder::new();
-    let mut acc = OpenRouterStreamAccumulator::default();
-    let mut done = false;
+    let mut parser = OpenRouterFrameParser::new(ctx, id_alloc, event_tx, thinking_cb, None);
 
     for chunk in chunks {
         decoder.push(chunk);
@@ -69,33 +71,83 @@ where
         let frames =
             iter::from_fn(|| decoder.next_frame().transpose()).collect::<Result<Vec<_>, _>>()?;
         for frame in frames {
-            if process_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
-                .await?
-            {
-                done = true;
-                break;
+            if parser.push(&frame).await? {
+                return parser.finish(decoder.comments_seen()).await;
             }
         }
-        if done {
-            break;
+    }
+    if let Some(frame) = decoder.finish()? {
+        parser.push(&frame).await?;
+    }
+    parser.finish(decoder.comments_seen()).await
+}
+
+/// Parser of the frames of one reply. Each frame sends its events at once.
+pub(crate) struct OpenRouterFrameParser<'a> {
+    ctx: &'a ParseContext,
+    id_alloc: &'a LogicalCallIdAllocator,
+    event_tx: &'a mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&'a ThinkingCallback>,
+    replay_store: Option<&'a dyn ReplayPayloadStore>,
+    acc: OpenRouterStreamAccumulator,
+}
+
+impl<'a> OpenRouterFrameParser<'a> {
+    pub(crate) fn new(
+        ctx: &'a ParseContext,
+        id_alloc: &'a LogicalCallIdAllocator,
+        event_tx: &'a mpsc::Sender<ProviderEvent>,
+        thinking_cb: Option<&'a ThinkingCallback>,
+        replay_store: Option<&'a dyn ReplayPayloadStore>,
+    ) -> Self {
+        Self {
+            ctx,
+            id_alloc,
+            event_tx,
+            thinking_cb,
+            replay_store,
+            acc: OpenRouterStreamAccumulator::default(),
         }
     }
 
-    if !done {
-        if let Some(frame) = decoder.finish()? {
-            process_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb).await?;
+    /// Read the next frame. Returns `true` when the reply is complete.
+    pub(crate) async fn push(&mut self, frame: &SseFrame<'_>) -> Result<bool, OpenRouterError> {
+        process_sse_frame(
+            &frame.data,
+            &mut self.acc,
+            self.ctx,
+            self.id_alloc,
+            self.event_tx,
+            self.thinking_cb,
+        )
+        .await
+    }
+
+    /// Whether the reply has sent events.
+    pub(crate) const fn has_sent_events(&self) -> bool {
+        self.acc.acknowledged
+    }
+
+    /// End the reply and return the turn.
+    pub(crate) async fn finish(
+        mut self,
+        keepalive_comments_seen: usize,
+    ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+        self.acc.keepalive_comments_seen = keepalive_comments_seen;
+        if !self.acc.seen_any_frame {
+            return Err(OpenRouterError::MalformedResponse(
+                "OpenRouter SSE stream contained zero data frames".to_owned(),
+            ));
         }
+        finalize_openrouter_turn(
+            self.acc,
+            self.ctx,
+            self.event_tx,
+            self.thinking_cb,
+            self.replay_store,
+        )
+        .await
     }
-
-    acc.keepalive_comments_seen = decoder.comments_seen();
-
-    if !acc.seen_any_frame {
-        return Err(OpenRouterError::MalformedResponse(
-            "OpenRouter SSE stream contained zero data frames".to_owned(),
-        ));
-    }
-
-    finalize_openrouter_turn(acc, ctx, event_tx, thinking_cb).await
 }
 
 /// Parse a complete `OpenRouter` SSE byte payload.
@@ -127,6 +179,18 @@ pub async fn parse_openrouter_body(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+    parse_openrouter_body_with_store(json_bytes, ctx, id_alloc, event_tx, thinking_cb, None).await
+}
+
+/// Like [`parse_openrouter_body`], and keep the replay payload in `replay_store`.
+pub(crate) async fn parse_openrouter_body_with_store(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         OpenRouterError::MalformedResponse(format!(
             "invalid OpenRouter JSON response body: {error}"
@@ -150,7 +214,7 @@ pub async fn parse_openrouter_body(
     };
 
     ingest_chunk_object(&payload, &mut acc, ctx, id_alloc, event_tx, thinking_cb).await?;
-    finalize_openrouter_turn(acc, ctx, event_tx, thinking_cb).await
+    finalize_openrouter_turn(acc, ctx, event_tx, thinking_cb, replay_store).await
 }
 
 async fn process_sse_frame(
@@ -203,6 +267,13 @@ async fn ingest_chunk_object(
         {
             acc.response_id = Some(id.to_owned());
         }
+    }
+    if let Some(model) = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+    {
+        acc.response_model = Some(model.to_owned());
     }
     if acc.upstream_provider.is_none() {
         if let Some(provider_name) = payload

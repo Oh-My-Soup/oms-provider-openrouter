@@ -15,6 +15,8 @@
 //!   `cached_tokens`, and maps mid-stream HTTP 200 SSE `{"error": ...}` frames to typed errors.
 //! - **Strict B4 Correlation**: Rejects duplicate, conflicting or missing/empty native
 //!   `tool_calls[].id` fail-closed before emitting `ToolCallProposed` or `Completed`.
+//! - **Reasoning Replay**: `reasoning_details` are stored and sent back unchanged while provider,
+//!   endpoint, account and model stay the same.
 //! - **Refusal Isolation**: A refused or content-filtered turn returns no content, tool calls
 //!   or replay attachments.
 //! - **Error Text**: Upstream error text is scrubbed of credential patterns and size limited.
@@ -27,6 +29,7 @@ pub mod config;
 pub mod encode;
 pub mod error;
 pub mod generation;
+pub mod model_rules;
 pub mod parse;
 pub mod provider;
 
@@ -43,12 +46,15 @@ pub use encode::{
     ContributionResolver, EncodeOptions, EncodedOpenRouterRequest, InMemoryContributionResolver,
     build_openrouter_headers, compute_projection_digest, effective_model,
     encode_openrouter_request, encode_openrouter_request_with_options, encode_tool_descriptor,
-    encode_tool_outcome, is_anthropic_model,
+    encode_tool_outcome,
 };
 pub use error::{MalformedCorrelationKind, OpenRouterError};
 pub use generation::{
     MAX_GENERATION_ID_LEN, OpenRouterGenerationStats, build_generation_stats_request,
     fetch_generation_stats, parse_generation_stats_body, validate_generation_id,
+};
+pub use model_rules::{
+    ModelCapabilities, ReasoningScope, is_anthropic_model, model_capabilities, model_family,
 };
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
