@@ -90,6 +90,7 @@ pub(crate) struct OpenRouterFrameParser<'a> {
     thinking_cb: Option<&'a ThinkingCallback>,
     replay_store: Option<&'a dyn ReplayPayloadStore>,
     acc: OpenRouterStreamAccumulator,
+    is_done: bool,
 }
 
 impl<'a> OpenRouterFrameParser<'a> {
@@ -107,12 +108,13 @@ impl<'a> OpenRouterFrameParser<'a> {
             thinking_cb,
             replay_store,
             acc: OpenRouterStreamAccumulator::default(),
+            is_done: false,
         }
     }
 
     /// Read the next frame. Returns `true` when the reply is complete.
     pub(crate) async fn push(&mut self, frame: &SseFrame<'_>) -> Result<bool, OpenRouterError> {
-        process_sse_frame(
+        self.is_done = process_sse_frame(
             &frame.data,
             &mut self.acc,
             self.ctx,
@@ -120,7 +122,8 @@ impl<'a> OpenRouterFrameParser<'a> {
             self.event_tx,
             self.thinking_cb,
         )
-        .await
+        .await?;
+        Ok(self.is_done)
     }
 
     /// Whether the reply has sent events.
@@ -137,6 +140,12 @@ impl<'a> OpenRouterFrameParser<'a> {
         if !self.acc.seen_any_frame {
             return Err(OpenRouterError::MalformedResponse(
                 "OpenRouter SSE stream contained zero data frames".to_owned(),
+            ));
+        }
+        if !self.is_done && self.acc.finish_reason_raw.is_none() {
+            return Err(OpenRouterError::MalformedResponse(
+                "OpenRouter SSE stream ended before a finish reason, so the reply is incomplete"
+                    .to_owned(),
             ));
         }
         finalize_openrouter_turn(

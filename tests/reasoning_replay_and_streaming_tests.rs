@@ -853,3 +853,58 @@ async fn the_second_request_has_no_reasoning_at_all() {
         .unwrap();
     assert_eq!(details_per_request(&broker), [1, 0]);
 }
+
+/// Run one turn whose reply is `frames` and then the end of the connection.
+async fn run_frames(frames: &[Value]) -> (Result<Vec<Value>, String>, Vec<ProviderEvent>) {
+    let broker = Arc::new(ScriptedBroker::default());
+    let frames: Vec<String> = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    let chunks: Vec<&[u8]> = frames.iter().map(String::as_bytes).collect();
+    broker.respond(200, &chunks);
+    let (sender, mut events) = mpsc::channel(64);
+    let request = plan(1, vec![message(1, MessageRole::User, vec![text("hi")])]);
+    let arguments = provider(&broker)
+        .stream_turn_typed(request, sender)
+        .await
+        .map(|turn| {
+            turn.tool_calls
+                .into_iter()
+                .map(|call| call.arguments_json)
+                .collect()
+        })
+        .map_err(|error| error.to_string());
+    (arguments, drain(&mut events))
+}
+
+fn call_frame(arguments: &str, finish_reason: Option<&str>) -> Value {
+    json!({"id": "gen-1", "choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": arguments}
+        }]},
+        "finish_reason": finish_reason
+    }]})
+}
+
+fn has_finished(events: &[ProviderEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_too_early_is_an_error() {
+    // The arguments of the call were still to come, so it must not run without any.
+    let (result, events) = run_frames(&[call_frame("", None)]).await;
+    let error = result.unwrap_err();
+    assert!(error.contains("ended before a finish reason"), "{error}");
+    assert!(!has_finished(&events));
+
+    // A finish reason is enough. `[DONE]` can be missing.
+    let (result, _) = run_frames(&[call_frame("{}", Some("tool_calls"))]).await;
+    assert_eq!(result, Ok(vec![json!({})]));
+}
