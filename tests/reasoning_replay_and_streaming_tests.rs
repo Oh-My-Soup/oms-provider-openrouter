@@ -908,3 +908,17 @@ async fn a_stream_that_ends_too_early_is_an_error() {
     let (result, _) = run_frames(&[call_frame("{}", Some("tool_calls"))]).await;
     assert_eq!(result, Ok(vec![json!({})]));
 }
+
+#[tokio::test]
+async fn a_call_that_the_token_limit_cut_off_does_not_run() {
+    for arguments in ["", "{\"path\":"] {
+        let (result, events) = run_frames(&[call_frame(arguments, Some("length"))]).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("inside the arguments"), "{error}");
+        assert!(!has_finished(&events));
+    }
+
+    // The limit came after the last call was complete.
+    let (result, _) = run_frames(&[call_frame("{\"n\":1}", Some("length"))]).await;
+    assert_eq!(result, Ok(vec![json!({"n": 1})]));
+}

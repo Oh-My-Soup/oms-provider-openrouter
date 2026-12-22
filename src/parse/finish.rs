@@ -12,6 +12,7 @@ use oms_provider_support::{
     call_correlation::{NativeCall, NativeCallIdFault, check_native_call_ids},
     scrub_error_label, store_verified_payload,
 };
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -114,6 +115,7 @@ pub(super) async fn finalize_openrouter_turn(
     // RFC-0001 B4: Validate the entire tool-call batch BEFORE emitting ANY
     // `ToolCallProposed` or `Completed` events.
     validate_tool_call_batch(&acc.tool_calls)?;
+    reject_cut_off_call(&acc)?;
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
     if !acc.reasoning_buf.is_empty() {
@@ -237,6 +239,27 @@ pub(super) async fn finalize_openrouter_turn(
         keepalive_comments_seen: acc.keepalive_comments_seen,
         replay_payload,
     })
+}
+
+/// Refuse a reply that the token limit ended inside the arguments of its last call, so that the
+/// call never runs with a part of them.
+///
+/// Arguments are a JSON object, so a part of them is empty or not valid JSON.
+fn reject_cut_off_call(acc: &OpenRouterStreamAccumulator) -> Result<(), OpenRouterError> {
+    let Some(last_call) = acc.tool_calls.values().next_back() else {
+        return Ok(());
+    };
+    let is_cut_off = matches!(
+        acc.finish_reason_raw.as_deref(),
+        Some("length" | "max_tokens")
+    );
+    if !is_cut_off || serde_json::from_str::<IgnoredAny>(&last_call.arguments_buf).is_ok() {
+        return Ok(());
+    }
+    Err(OpenRouterError::MalformedResponse(format!(
+        "the token limit ended the reply inside the arguments of tool call `{}`, so no call was run",
+        scrub_error_label(&last_call.tool_name)
+    )))
 }
 
 /// RFC-0001 B4: each host-owned call of the batch needs a valid native `id` of its own.
