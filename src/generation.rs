@@ -2,15 +2,19 @@
 //! query/path injection rejection (faithful to upstream `openrouter-generation.ts` and
 //! RFC-0001 R19 / B5).
 
-use crate::config::{EpochSnapshot, OpenRouterConfig};
-use crate::error::OpenRouterError;
-use crate::parse::extract_error_fields;
+use std::collections::BTreeMap;
+
 use oms_contracts::HttpBrokerRequest;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use url::Url;
+
+use crate::{
+    config::{EpochSnapshot, OpenRouterConfig},
+    error::OpenRouterError,
+    parse::extract_error_fields,
+};
 
 /// Maximum permitted length in bytes for an OpenRouter generation ID.
 pub const MAX_GENERATION_ID_LEN: usize = 256;

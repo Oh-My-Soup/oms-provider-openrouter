@@ -2,20 +2,14 @@
 //! `provider_id = "openrouter"`) strictly over the brokered [`oms_sdk::HttpCredentialBroker`]
 //! boundary (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use crate::config::{
-    Clock, EpochProvider, LogicalCallIdAllocator, OpenRouterConfig, StaticEpochProvider,
-    SystemClock, PROVIDER_ID,
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use crate::encode::{
-    encode_openrouter_request_with_options, ContributionResolver, EncodeOptions,
-    EncodedOpenRouterRequest,
-};
-use crate::error::OpenRouterError;
-use crate::generation::{fetch_generation_stats, OpenRouterGenerationStats};
-use crate::parse::{
-    extract_error_fields, is_sse_response, parse_openrouter_body,
-    parse_openrouter_stream_with_callback, OpenRouterTurnOutcome, ParseContext, ThinkingCallback,
-};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ConnectionEpoch, ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
@@ -23,10 +17,24 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        Clock, EpochProvider, LogicalCallIdAllocator, OpenRouterConfig, PROVIDER_ID,
+        StaticEpochProvider, SystemClock,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedOpenRouterRequest,
+        encode_openrouter_request_with_options,
+    },
+    error::OpenRouterError,
+    generation::{OpenRouterGenerationStats, fetch_generation_stats},
+    parse::{
+        OpenRouterTurnOutcome, ParseContext, ThinkingCallback, extract_error_fields,
+        is_sse_response, parse_openrouter_body, parse_openrouter_stream_with_callback,
+    },
+};
 
 /// OpenRouter Unified Gateway provider implementing [`oms_sdk::Provider`] (OMS v2 Slot 1).
 ///

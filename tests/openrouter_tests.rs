@@ -3,6 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec,
     ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, MessageRole, ModuleManifest,
@@ -12,22 +20,21 @@ use oms_contracts::{
     ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_openrouter::{
-    encode_openrouter_request, is_anthropic_model, parse_openrouter_sse_chunks,
     DataCollectionPolicy, FixedClock, LogicalCallIdAllocator, MalformedCorrelationKind,
     ModelProvider, OpenRouterConfig, OpenRouterError, OpenRouterProvider,
-    OpenRouterProviderPreferences, ParseContext, ProviderSort, PROVIDER_ID, PROVIDER_MODULE_ID,
+    OpenRouterProviderPreferences, PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext, ProviderSort,
+    encode_openrouter_request, is_anthropic_model, parse_openrouter_sse_chunks,
 };
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
@@ -192,7 +199,10 @@ async fn write_chunked_sse(stream: &mut TcpStream, chunks: &[&[u8]]) {
         .expect("write SSE headers");
     for chunk in chunks {
         let header = format!("{:x}\r\n", chunk.len());
-        stream.write_all(header.as_bytes()).await.expect("chunk len");
+        stream
+            .write_all(header.as_bytes())
+            .await
+            .expect("chunk len");
         stream.write_all(chunk).await.expect("chunk bytes");
         stream.write_all(b"\r\n").await.expect("chunk crlf");
         stream.flush().await.expect("flush chunk");
@@ -317,9 +327,11 @@ async fn live_streaming_keepalive_reasoning_tool_calls_cost_and_turn2_replay() {
         e,
         ProviderEvent::ReasoningDelta { delta } if delta == "Inspecting Cargo.toml first."
     )));
-    assert!(events1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(
+        events1
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+    );
 
     // --- Turn 2: Tool Result Replay ---
     let assistant_msg = mk_msg(
@@ -395,10 +407,12 @@ async fn live_streaming_keepalive_reasoning_tool_calls_cost_and_turn2_replay() {
     assert_eq!(msgs2[1]["tool_calls"][0]["function"]["name"], "read_file");
     assert_eq!(msgs2[2]["role"], "tool");
     assert_eq!(msgs2[2]["tool_call_id"], "call_or_001");
-    assert!(msgs2[2]["content"]
-        .as_str()
-        .expect("tool content")
-        .contains("oms-provider-openrouter"));
+    assert!(
+        msgs2[2]["content"]
+            .as_str()
+            .expect("tool content")
+            .contains("oms-provider-openrouter")
+    );
 }
 
 // ============================================================================
@@ -590,8 +604,8 @@ fn request_encoder_routing_prefs_fallbacks_headers_and_anthropic_cache_control()
         vec![sample_read_file_tool()],
     );
 
-    let encoded = encode_openrouter_request(&config, &plan_claude, 1_700_200_000_000)
-        .expect("encode claude");
+    let encoded =
+        encode_openrouter_request(&config, &plan_claude, 1_700_200_000_000).expect("encode claude");
 
     assert!(encoded.anthropic_cache_control_applied);
     assert_eq!(encoded.body["model"], "anthropic/claude-3.5-sonnet");
@@ -847,10 +861,12 @@ async fn b5_http_302_redirect_rejected_fail_closed_with_zero_secret_leakage() {
     let trap_hits_clone = Arc::clone(&trap_hits);
 
     let trap_task = tokio::spawn(async move {
-        if let Ok((mut s, _)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), trap_listener.accept())
-                .await
-                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ok")))
+        if let Ok((mut s, _)) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            trap_listener.accept(),
+        )
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ok")))
         {
             trap_hits_clone.fetch_add(1, Ordering::SeqCst);
             let _ = read_http_request(&mut s).await;
@@ -1067,18 +1083,26 @@ fn oms_module_toml_manifest_contract_and_provider_id_validation() {
 
     let iface = &manifest.interfaces[0];
     assert_eq!(iface.slot, ContractSlot::Provider);
-    assert!(iface
-        .negotiated_features
-        .contains(&"streaming_sse".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"provider_routing".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"anthropic_cache_control".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"generation_metadata".to_owned()));
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"streaming_sse".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"provider_routing".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"anthropic_cache_control".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"generation_metadata".to_owned())
+    );
 
     assert!(iface.capabilities.iter().any(|cap| matches!(
         cap,

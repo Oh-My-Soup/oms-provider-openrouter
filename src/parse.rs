@@ -3,19 +3,25 @@
 //! + inline `<think>...</think>` splitting, inline `usage.cost` & `cached_tokens`,
 //! mid-stream `{"error": ...}` framing, and RFC-0001 B4 tool-call correlation enforcement.
 
-use crate::config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID};
-use crate::error::{MalformedCorrelationKind, OpenRouterError};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
 use oms_contracts::{
-    BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
-    ModuleId, ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderItemId,
-    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
-    ToolCallSpec, TurnId, PROVIDER_ATTACHMENT_VERSION,
+    BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
+    TokenUsage, ToolCallSpec, TurnId,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    error::{MalformedCorrelationKind, OpenRouterError},
+};
 
 /// Optional callback invoked with live thinking/reasoning deltas.
 pub type ThinkingCallback = Arc<dyn Fn(&str) + Send + Sync>;
@@ -155,10 +161,10 @@ impl Utf8SseDecoder {
                     if valid_up_to > 0 {
                         let valid_str = std::str::from_utf8(&slice[offset..offset + valid_up_to])
                             .map_err(|e| {
-                                OpenRouterError::MalformedResponse(format!(
-                                    "UTF-8 validation error: {e}"
-                                ))
-                            })?;
+                            OpenRouterError::MalformedResponse(format!(
+                                "UTF-8 validation error: {e}"
+                            ))
+                        })?;
                         self.ingest_str(valid_str, &mut frames);
                         offset += valid_up_to;
                     }
@@ -937,7 +943,8 @@ fn accumulate_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        last_obj.insert(frag_key.to_owned(), Value::String(format!("{prev}{frag}")));
+                        last_obj
+                            .insert(frag_key.to_owned(), Value::String(format!("{prev}{frag}")));
                     }
                 } else if !v.is_null() || !last_obj.contains_key(k) {
                     last_obj.insert(k.clone(), v.clone());
@@ -1098,7 +1105,11 @@ async fn finalize_openrouter_turn(
         &tool_calls,
     )?;
     for att in &replay_attachments {
-        send_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     let finish_reason = determine_finish_reason(
@@ -1318,8 +1329,8 @@ pub fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     }
 
     let input_tokens = prompt_opt.unwrap_or(0);
-    let output_tokens = completion_opt
-        .unwrap_or_else(|| total_opt.unwrap_or(0).saturating_sub(input_tokens));
+    let output_tokens =
+        completion_opt.unwrap_or_else(|| total_opt.unwrap_or(0).saturating_sub(input_tokens));
     let cached_input_tokens = val
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| val.pointer("/input_tokens_details/cached_tokens"))

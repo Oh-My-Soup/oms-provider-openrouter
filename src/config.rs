@@ -1,16 +1,20 @@
 //! OpenRouter routing, attribution, reasoning, cache-control, and security configuration
 //! (RFC-0001 §2.2, §4.3, §4.4 Slot 1, R19, B5).
 
-use crate::error::OpenRouterError;
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderAccountAffinity,
     RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::error::OpenRouterError;
 
 /// Stable provider identifier returned by [`oms_sdk::Provider::provider_id`].
 pub const PROVIDER_ID: &str = "openrouter";

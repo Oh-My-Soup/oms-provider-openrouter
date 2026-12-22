@@ -3,17 +3,21 @@
 //! Anthropic `cache_control: { type: "ephemeral" }` breakpoints
 //! (RFC-0001 §4.4 Slot 1, R9–R11, B4).
 
-use crate::config::OpenRouterConfig;
-use crate::error::{MalformedCorrelationKind, OpenRouterError};
-use crate::parse::strip_leading_think_tags;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
     InjectionReceipt, LogicalCallId, MessageRole, PromptRegion, ProviderCallId,
     ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolOutcome,
     ToolResultBlock,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::OpenRouterConfig,
+    error::{MalformedCorrelationKind, OpenRouterError},
+    parse::strip_leading_think_tags,
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
 /// inside [`ProviderRequestPlan::messages`].
@@ -94,10 +98,7 @@ pub struct EncodedOpenRouterRequest {
 }
 
 /// Resolve the effective OpenRouter model slug (`plan.model` falls back to `config.model`).
-pub fn effective_model<'a>(
-    config: &'a OpenRouterConfig,
-    plan: &'a ProviderRequestPlan,
-) -> &'a str {
+pub fn effective_model<'a>(config: &'a OpenRouterConfig, plan: &'a ProviderRequestPlan) -> &'a str {
     let plan_model = plan.model.trim();
     if plan_model.is_empty() {
         config.model.trim()
@@ -224,11 +225,16 @@ pub fn compute_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -311,11 +317,8 @@ pub fn encode_openrouter_request_with_options(
         }
     }
 
-    let (system_contributions, developer_contributions) = collect_contributions(
-        plan,
-        &embedded_injection_ids,
-        options.contribution_resolver,
-    );
+    let (system_contributions, developer_contributions) =
+        collect_contributions(plan, &embedded_injection_ids, options.contribution_resolver);
 
     let mut wire_messages: Vec<Value> = Vec::new();
 
@@ -383,8 +386,8 @@ pub fn encode_openrouter_request_with_options(
 
     if let Some(ref prefs) = config.provider_preferences {
         if !prefs.is_empty() {
-            let prefs_val = serde_json::to_value(prefs)
-                .map_err(|e| OpenRouterError::Json(e.to_string()))?;
+            let prefs_val =
+                serde_json::to_value(prefs).map_err(|e| OpenRouterError::Json(e.to_string()))?;
             body.insert("provider".to_owned(), prefs_val);
         }
     }
@@ -522,10 +525,7 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
                         .and_then(Value::as_str)
                         .is_some_and(|t| !t.trim().is_empty());
                     if is_text && has_non_empty_text {
-                        part_obj.insert(
-                            "cache_control".to_owned(),
-                            json!({ "type": "ephemeral" }),
-                        );
+                        part_obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
                         return true;
                     }
                 }
@@ -547,11 +547,16 @@ fn collect_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
@@ -783,8 +788,7 @@ fn encode_message_slice(
                         );
                     }
                     if !encoded_tool_calls.is_empty() {
-                        asst_obj
-                            .insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
+                        asst_obj.insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
                     }
                     out_messages.push(Value::Object(asst_obj));
                 }

@@ -28,31 +28,32 @@ pub mod parse;
 pub mod provider;
 
 pub use config::{
-    resolve_openrouter_chat_endpoint, resolve_openrouter_generation_endpoint, AtomicEpochProvider,
-    Clock, DataCollectionPolicy, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
-    OpenRouterConfig, OpenRouterProviderPreferences, ProviderSort, StaticEpochProvider,
-    SystemClock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_OPENROUTER_BASE_URL,
-    DEFAULT_OPENROUTER_ENDPOINT, DEFAULT_OPENROUTER_GENERATION_ENDPOINT, DEFAULT_TIMEOUT_MS,
-    OPENROUTER_API_FAMILY, PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
+    DEFAULT_OPENROUTER_BASE_URL, DEFAULT_OPENROUTER_ENDPOINT,
+    DEFAULT_OPENROUTER_GENERATION_ENDPOINT, DEFAULT_TIMEOUT_MS, DataCollectionPolicy,
+    EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator, OPENROUTER_API_FAMILY,
+    OpenRouterConfig, OpenRouterProviderPreferences, PROVIDER_ID, PROVIDER_MODULE_ID,
+    PROVIDER_VERSION, ProviderSort, StaticEpochProvider, SystemClock,
+    resolve_openrouter_chat_endpoint, resolve_openrouter_generation_endpoint,
 };
 pub use encode::{
+    ContributionResolver, EncodeOptions, EncodedOpenRouterRequest, InMemoryContributionResolver,
     build_openrouter_headers, compute_projection_digest, effective_model,
     encode_openrouter_request, encode_openrouter_request_with_options, encode_tool_descriptor,
-    encode_tool_outcome, is_anthropic_model, ContributionResolver, EncodeOptions,
-    EncodedOpenRouterRequest, InMemoryContributionResolver,
+    encode_tool_outcome, is_anthropic_model,
 };
 pub use error::{MalformedCorrelationKind, OpenRouterError};
 pub use generation::{
-    build_generation_stats_request, fetch_generation_stats, parse_generation_stats_body,
-    validate_generation_id, OpenRouterGenerationStats, MAX_GENERATION_ID_LEN,
+    MAX_GENERATION_ID_LEN, OpenRouterGenerationStats, build_generation_stats_request,
+    fetch_generation_stats, parse_generation_stats_body, validate_generation_id,
 };
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    is_sse_response, parse_openrouter_body, parse_openrouter_inline_cost,
-    parse_openrouter_sse_chunks, parse_openrouter_stream, parse_openrouter_stream_with_callback,
-    parse_token_usage, strip_leading_think_tags, OpenRouterCallCorrelation,
-    OpenRouterReplayPayload, OpenRouterTurnOutcome, ParseContext, ThinkSplitChunk,
-    ThinkTagStreamSplitter, ThinkingCallback, Utf8SseDecoder,
+    OpenRouterCallCorrelation, OpenRouterReplayPayload, OpenRouterTurnOutcome, ParseContext,
+    ThinkSplitChunk, ThinkTagStreamSplitter, ThinkingCallback, Utf8SseDecoder, is_sse_response,
+    parse_openrouter_body, parse_openrouter_inline_cost, parse_openrouter_sse_chunks,
+    parse_openrouter_stream, parse_openrouter_stream_with_callback, parse_token_usage,
+    strip_leading_think_tags,
 };
 pub use provider::OpenRouterProvider;
