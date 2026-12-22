@@ -12,20 +12,23 @@ use std::{
     },
 };
 
+use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec,
-    ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, MessageRole, ModuleManifest,
-    ModuleTransport, MountMode, NetworkProtocol, PromptCacheRoutingKey, ProviderAccountAffinity,
-    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId,
-    SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome,
-    ToolOutput, ToolResultBlock, TrustClass, TurnId,
+    ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, HttpBrokerRequest,
+    HttpBrokerResponse, MessageRole, ModuleManifest, ModuleTransport, MountMode, NetworkProtocol,
+    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, RunId, SchedulingClass, SecretHandleId, SessionId,
+    SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_openrouter::{
     DataCollectionPolicy, FixedClock, LogicalCallIdAllocator, MalformedCorrelationKind,
     ModelProvider, OpenRouterConfig, OpenRouterError, OpenRouterProvider,
-    OpenRouterProviderPreferences, PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext, ProviderSort,
-    encode_openrouter_request, is_anthropic_model, parse_openrouter_sse_chunks,
+    OpenRouterProviderPreferences, OpenRouterTurnOutcome, PROVIDER_ID, PROVIDER_MODULE_ID,
+    ParseContext, ProviderSort, encode_openrouter_request, is_anthropic_model, is_sse_response,
+    parse_openrouter_body, parse_openrouter_sse_chunks,
 };
+use oms_sdk::{HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
     StreamingLiteralRedactor, canonical_origin,
@@ -1136,4 +1139,482 @@ fn oms_module_toml_manifest_contract_and_provider_id_validation() {
     let provider = OpenRouterProvider::new(config, broker).expect("provider");
     assert_eq!(provider.provider_id(), PROVIDER_ID);
     assert_eq!(provider.provider_id(), "openrouter");
+}
+
+// ============================================================================
+// Shared fixtures for the parser and error text tests below
+// ============================================================================
+
+/// Broker that answers every request with one canned response.
+struct CannedBroker {
+    status: u16,
+    body: Vec<u8>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for CannedBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Ok(HttpBrokerResponse {
+            status: self.status,
+            headers: BTreeMap::new(),
+            body: self.body.clone(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+fn canned_config() -> OpenRouterConfig {
+    OpenRouterConfig::new(
+        "openai/gpt-4o",
+        ProviderAccountAffinity::new("acct-canned").expect("acct"),
+        SecretHandleId::new("openrouter-api-key").expect("handle"),
+    )
+}
+
+fn canned_provider(status: u16, body: &[u8]) -> OpenRouterProvider {
+    let broker = CannedBroker {
+        status,
+        body: body.to_vec(),
+    };
+    OpenRouterProvider::new(canned_config(), Arc::new(broker)).expect("provider")
+}
+
+fn parse_ctx() -> ParseContext {
+    ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"parser-tests"),
+        compatibility_key: canned_config().compatibility_key(),
+        now_unix_ms: 1_700_200_000_000,
+    }
+}
+
+fn sse_body(frames: &[Value]) -> String {
+    let mut body = String::new();
+    for frame in frames {
+        body.push_str("data: ");
+        body.push_str(&frame.to_string());
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+/// One chat chunk whose delta holds a single `tool_calls` entry.
+fn tool_chunk(tool_call: &Value) -> Value {
+    json!({"id": "gen-1", "choices": [{"index": 0, "delta": {"tool_calls": [tool_call]}}]})
+}
+
+async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+async fn parse_frames(
+    frames: &[Value],
+) -> (
+    Result<OpenRouterTurnOutcome, OpenRouterError>,
+    Vec<ProviderEvent>,
+) {
+    let (tx, rx) = mpsc::channel(64);
+    let result = parse_openrouter_sse_chunks(
+        [sse_body(frames).as_bytes()],
+        &parse_ctx(),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+        None,
+    )
+    .await;
+    drop(tx);
+    (result, drain_events(rx).await)
+}
+
+fn assert_isolated_turn(
+    outcome: &OpenRouterTurnOutcome,
+    events: &[ProviderEvent],
+    expected: ProviderFinishReason,
+    expected_message: &str,
+) {
+    assert_eq!(outcome.turn.finish_reason, expected);
+    assert_eq!(
+        outcome.turn.tool_calls,
+        [] as [oms_contracts::ToolCallSpec; 0]
+    );
+    assert_eq!(outcome.turn.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(
+        outcome.turn.replay_attachments,
+        [] as [oms_contracts::ReplayAttachment; 0]
+    );
+    assert!(outcome.turn.continuation.is_none());
+    assert!(outcome.replay_payload.is_none());
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_)
+            | ProviderEvent::ReplayAttachmentProduced(_)
+            | ProviderEvent::ContinuationUpdated(_)
+    )));
+    let diagnostics: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::RefusalDiagnostic { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "expected one refusal diagnostic");
+    assert!(
+        diagnostics[0].contains(expected_message),
+        "unexpected refusal message: {}",
+        diagnostics[0]
+    );
+}
+
+fn assert_no_tool_proposal(events: &[ProviderEvent]) {
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+}
+
+// ============================================================================
+// Test 9: Refusal and `content_filter` suppress tool calls
+// ============================================================================
+
+#[tokio::test]
+async fn refusal_and_content_filter_suppress_tool_calls() {
+    let tool_call = json!({
+        "index": 0,
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": "{\"path\":\"secret.txt\"}"}
+    });
+
+    // Streamed tool call followed by a refusal.
+    let (refused, refused_events) = parse_frames(&[
+        json!({"id": "gen-ref", "choices": [{"index": 0, "delta": {"content": "Partial"}}]}),
+        tool_chunk(&tool_call),
+        json!({
+            "id": "gen-ref",
+            "choices": [{
+                "index": 0,
+                "delta": {"refusal": "Cannot access that file."},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 9, "cost": 0.25}
+        }),
+    ])
+    .await;
+    let refused = refused.expect("a refused turn completes");
+    assert_isolated_turn(
+        &refused,
+        &refused_events,
+        ProviderFinishReason::Refusal,
+        "Cannot access that file.",
+    );
+    assert_eq!(refused.turn.usage.input_tokens, 20);
+    assert_eq!(refused.inline_cost_usd, Some(0.25));
+
+    // Streamed tool call in a turn that ended with `content_filter`.
+    let (filtered, filtered_events) = parse_frames(&[
+        tool_chunk(&tool_call),
+        json!({
+            "id": "gen-cf",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]
+        }),
+    ])
+    .await;
+    assert_isolated_turn(
+        &filtered.expect("a filtered turn completes"),
+        &filtered_events,
+        ProviderFinishReason::ContentFilter,
+        "content_filter",
+    );
+
+    // Non-streaming body with both a refusal and a tool call.
+    let body = json!({
+        "id": "gen-json",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "refusal": "Policy prohibits this call.",
+                "tool_calls": [tool_call]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })
+    .to_string();
+    let (tx, rx) = mpsc::channel(64);
+    let outcome = parse_openrouter_body(
+        body.as_bytes(),
+        &parse_ctx(),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+        None,
+    )
+    .await
+    .expect("a refused JSON body completes");
+    drop(tx);
+    assert_isolated_turn(
+        &outcome,
+        &drain_events(rx).await,
+        ProviderFinishReason::Refusal,
+        "Policy prohibits this call.",
+    );
+}
+
+// ============================================================================
+// Test 10: Conflicting tool call ids and streamed tool names
+// ============================================================================
+
+#[tokio::test]
+async fn conflicting_tool_call_id_is_rejected() {
+    let (result, events) = parse_frames(&[
+        tool_chunk(&json!({
+            "index": 0,
+            "id": "call_first",
+            "function": {"name": "read_file", "arguments": "{\"path\":"}
+        })),
+        tool_chunk(&json!({
+            "index": 0,
+            "id": "call_second",
+            "function": {"arguments": "\"a.rs\"}"}
+        })),
+    ])
+    .await;
+    let err = result.expect_err("conflicting ids must be rejected");
+    assert!(
+        matches!(
+            &err,
+            OpenRouterError::MalformedNativeCorrelation {
+                kind: MalformedCorrelationKind::ConflictingCallId,
+                native_call_id: Some(id),
+                ..
+            } if id == "call_second"
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(err.to_string().contains("conflicting_call_id"));
+    assert_no_tool_proposal(&events);
+}
+
+#[tokio::test]
+async fn streamed_tool_name_keeps_repeated_fragments() {
+    // Repeated fragments are part of the name.
+    let (result, _events) = parse_frames(&[
+        tool_chunk(&json!({"index": 0, "id": "call_aa", "function": {"name": "a"}})),
+        tool_chunk(&json!({"index": 0, "function": {"name": "a"}})),
+        tool_chunk(&json!({"index": 0, "function": {"name": "_tool", "arguments": "{}"}})),
+        tool_chunk(&json!({"index": 1, "id": "call_dd", "function": {"name": "d"}})),
+        tool_chunk(&json!({"index": 1, "function": {"name": "d", "arguments": "{}"}})),
+    ])
+    .await;
+    let calls = result.expect("fragmented names parse").turn.tool_calls;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].tool_name, "aa_tool");
+    assert_eq!(calls[1].tool_name, "dd");
+
+    // A server that repeats the id and full name does not double the name.
+    let (result, _events) = parse_frames(&[
+        tool_chunk(&json!({
+            "index": 0,
+            "id": "call_rep",
+            "function": {"name": "read_file", "arguments": "{\"path\":"}
+        })),
+        tool_chunk(&json!({
+            "index": 0,
+            "id": "call_rep",
+            "function": {"name": "read_file", "arguments": "\"a.rs\"}"}
+        })),
+    ])
+    .await;
+    let calls = result.expect("a repeated header parses").turn.tool_calls;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "read_file");
+    assert_eq!(calls[0].arguments_json, json!({"path": "a.rs"}));
+}
+
+// ============================================================================
+// Test 11: Upstream error text is scrubbed and size limited
+// ============================================================================
+
+/// Error message whose key crosses the 512-byte limit, so truncating first would leak its start.
+fn message_with_key_at_limit() -> String {
+    format!("{} sk-or-v1-{}", "x".repeat(490), "a".repeat(64))
+}
+
+fn assert_scrubbed(text: &str) {
+    for secret in [
+        "sk-or-v1-",
+        "xai-leaked",
+        "tok_secret",
+        "raw_key_xyz",
+        "my_api_key_42",
+        "AIzaLeaked",
+    ] {
+        assert!(!text.contains(secret), "leaked `{secret}` in: {text}");
+    }
+    assert!(text.contains("[REDACTED]"), "nothing scrubbed in: {text}");
+}
+
+async fn http_error(status: u16, body: &[u8]) -> (Option<String>, String) {
+    let plan = mk_plan(
+        1,
+        "openai/gpt-4o",
+        vec![mk_msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+    let (tx, _rx) = mpsc::channel(8);
+    let err = canned_provider(status, body)
+        .stream_turn_typed(plan, tx)
+        .await
+        .expect_err("an HTTP error must fail the turn");
+    match err {
+        OpenRouterError::HttpStatus {
+            provider_code,
+            body_excerpt,
+            ..
+        } => (provider_code, body_excerpt),
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn http_error_excerpt_is_scrubbed_and_bounded() {
+    let body = json!({"error": {
+        "code": "invalid_api_key",
+        "message": "Incorrect API key provided: sk-or-v1-secret999. Rejected Bearer tok_secret_abc, x-api-key: raw_key_xyz, api_key=my_api_key_42 and xai-leaked1-0123456789."
+    }})
+    .to_string();
+    let (code, excerpt) = http_error(401, body.as_bytes()).await;
+    assert_eq!(code.as_deref(), Some("invalid_api_key"));
+    assert_scrubbed(&excerpt);
+    assert!(excerpt.contains("Incorrect API key provided: [REDACTED]."));
+    assert!(excerpt.contains("Bearer [REDACTED]"));
+    assert!(excerpt.contains("x-api-key: [REDACTED]"));
+    assert!(excerpt.contains("api_key=[REDACTED]"));
+
+    let (_, excerpt) = http_error(
+        403,
+        b"Upstream rejected Bearer tok_secret_abc and AIzaLeaked333, task-123",
+    )
+    .await;
+    assert_scrubbed(&excerpt);
+    assert!(excerpt.contains("task-123"));
+
+    let message = message_with_key_at_limit();
+    let body = json!({"error": {"code": "sk-or-v1-in-code", "message": message}}).to_string();
+    let (code, excerpt) = http_error(401, body.as_bytes()).await;
+    assert_eq!(code.as_deref(), Some("[REDACTED]"));
+    assert_scrubbed(&excerpt);
+    let (_, excerpt) = http_error(502, message.as_bytes()).await;
+    assert_scrubbed(&excerpt);
+
+    let (_, excerpt) = http_error(502, "é".repeat(200_000).as_bytes()).await;
+    assert!(excerpt.len() <= 515, "excerpt is {} bytes", excerpt.len());
+}
+
+#[tokio::test]
+async fn key_without_a_known_pattern_is_not_cut_in_half() {
+    let message = format!("{}opaquecrossingthelimitsecretvalue tail", "x ".repeat(250));
+    let expected = format!("{}...", "x ".repeat(250));
+    let body = json!({"error": {"message": message}}).to_string();
+    assert_eq!(http_error(401, body.as_bytes()).await.1, expected);
+    assert_eq!(http_error(502, message.as_bytes()).await.1, expected);
+}
+
+#[tokio::test]
+async fn in_band_errors_are_scrubbed_and_bounded() {
+    let message = message_with_key_at_limit();
+    let error = json!({"code": "Bearer tok_secret_code", "message": message});
+    for frame in [
+        json!({"error": error}),
+        json!({"error": message}),
+        json!({"id": "gen-1", "choices": [{"index": 0, "delta": {}, "error": error}]}),
+    ] {
+        let (result, _events) = parse_frames(&[frame]).await;
+        match result.expect_err("an in-band error must fail the turn") {
+            OpenRouterError::ProviderError { code, message } => {
+                assert_scrubbed(&message);
+                assert!(message.len() <= 515);
+                assert!(code.is_none_or(|code| code == "Bearer [REDACTED]"));
+            }
+            other => panic!("expected ProviderError, got {other:?}"),
+        }
+    }
+
+    let long = json!({"error": {"code": "c".repeat(9_000), "message": "m ".repeat(9_000)}});
+    let (result, _events) = parse_frames(&[long]).await;
+    match result.expect_err("an in-band error must fail the turn") {
+        OpenRouterError::ProviderError { code, message } => {
+            assert!(code.expect("code").len() <= 131);
+            assert!(message.len() <= 515);
+        }
+        other => panic!("expected ProviderError, got {other:?}"),
+    }
+
+    // Upstream tool names and ids quoted in parse errors.
+    let (result, _events) = parse_frames(&[tool_chunk(&json!({
+        "index": 0,
+        "id": "call_1",
+        "function": {"name": "sk-or-v1-as-tool-name", "arguments": "{bad"}
+    }))])
+    .await;
+    let err = result.expect_err("invalid arguments must fail the turn");
+    assert_scrubbed(&format!("{err} | {err:?}"));
+
+    let (result, _events) = parse_frames(&[
+        tool_chunk(&json!({"index": 0, "id": "sk-or-v1-dup", "function": {"name": "read_file"}})),
+        tool_chunk(&json!({"index": 1, "id": "sk-or-v1-dup", "function": {"name": "read_file"}})),
+    ])
+    .await;
+    let err = result.expect_err("duplicate ids must fail the turn");
+    assert_scrubbed(&format!("{err} | {err:?}"));
+}
+
+#[tokio::test]
+async fn generation_lookup_errors_are_scrubbed_and_bounded() {
+    let message = message_with_key_at_limit();
+    let error_body =
+        json!({"error": {"code": "Bearer tok_secret_code", "message": message}}).to_string();
+    let mismatch_body = json!({"data": {"id": "sk-or-v1-returned-as-id"}}).to_string();
+
+    for (status, body) in [
+        (401, error_body.as_str()),
+        (502, message.as_str()),
+        (200, error_body.as_str()),
+        (200, mismatch_body.as_str()),
+    ] {
+        let err = canned_provider(status, body.as_bytes())
+            .fetch_generation_stats("gen-123")
+            .await
+            .expect_err("the lookup must fail");
+        let text = err.to_string();
+        assert_scrubbed(&text);
+        assert!(text.len() <= 700, "error text is {} bytes", text.len());
+    }
+}
+
+// ============================================================================
+// Test 12: SSE detection does not depend on the body being valid UTF-8
+// ============================================================================
+
+#[test]
+fn sse_detection_accepts_invalid_utf8() {
+    let no_headers = BTreeMap::new();
+    assert!(is_sse_response(&no_headers, b"data: {}\n\n\xff"));
+    assert!(is_sse_response(&no_headers, b"\r\n: ping\n\n\xff"));
+    assert!(!is_sse_response(&no_headers, b" {\"id\":\"\xff\"}"));
 }

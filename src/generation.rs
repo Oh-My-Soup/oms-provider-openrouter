@@ -14,6 +14,8 @@ use crate::{
     config::{EpochSnapshot, OpenRouterConfig},
     error::OpenRouterError,
     parse::extract_error_fields,
+    provider::parse_http_error_excerpt,
+    scrub::scrub_error_label,
 };
 
 /// Maximum permitted length in bytes for an `OpenRouter` generation ID.
@@ -162,7 +164,9 @@ pub fn parse_generation_stats_body(
 
     if returned_id != expected_id {
         return Err(OpenRouterError::MalformedResponse(format!(
-            "OpenRouter generation metadata id mismatch: expected `{expected_id}`, got `{returned_id}`"
+            "OpenRouter generation metadata id mismatch: expected `{}`, got `{}`",
+            scrub_error_label(expected_id),
+            scrub_error_label(returned_id)
         )));
     }
 
@@ -239,34 +243,4 @@ fn parse_u64_or_rounded_f64(val: &Value) -> Option<u64> {
     val.as_f64()
         .filter(|float| float.is_finite() && *float >= 0.0)
         .map(|float| float.round() as u64)
-}
-
-fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        if let Some(err) = val.get("error") {
-            let (code, msg) = extract_error_fields(Some(err), "");
-            if !msg.is_empty() {
-                return (code, truncate_utf8(&msg, 512));
-            }
-        }
-    }
-    let text = String::from_utf8_lossy(body);
-    (None, truncate_utf8(text.trim(), 512))
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    #[expect(
-        clippy::string_slice,
-        reason = "`end` is below the length and walked back to a char boundary"
-    )]
-    let mut out = text[..end].to_owned();
-    out.push_str("...");
-    out
 }

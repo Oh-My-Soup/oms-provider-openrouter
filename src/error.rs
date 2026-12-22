@@ -13,6 +13,8 @@ pub enum MalformedCorrelationKind {
     MissingOrEmptyCallId,
     /// Two or more host-owned function calls in the same batch shared a native `id`.
     DuplicateCallId,
+    /// Streamed deltas for the same tool call `index` supplied conflicting non-empty native `id`s.
+    ConflictingCallId,
 }
 
 impl fmt::Display for MalformedCorrelationKind {
@@ -20,6 +22,7 @@ impl fmt::Display for MalformedCorrelationKind {
         match self {
             Self::MissingOrEmptyCallId => f.write_str("missing_or_empty_call_id"),
             Self::DuplicateCallId => f.write_str("duplicate_call_id"),
+            Self::ConflictingCallId => f.write_str("conflicting_call_id"),
         }
     }
 }
@@ -28,7 +31,7 @@ impl fmt::Display for MalformedCorrelationKind {
 /// SSE/JSON response parsing, and generation metadata queries.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum OpenRouterError {
-    /// RFC-0001 B4: Provider batch contained duplicate or missing/empty native `id`s
+    /// RFC-0001 B4: Provider batch contained duplicate, conflicting or missing/empty native `id`s
     /// on host-owned function calls; rejected fail-closed prior to tool execution.
     #[error("MalformedNativeCorrelation ({kind}): {detail}")]
     MalformedNativeCorrelation {

@@ -13,8 +13,11 @@
 //!   `: OPENROUTER PROCESSING` keep-alive comments cleanly, splits inline `<think>...</think>`
 //!   alongside `delta.reasoning` / `delta.reasoning_details`, parses inline `usage.cost` &
 //!   `cached_tokens`, and maps mid-stream HTTP 200 SSE `{"error": ...}` frames to typed errors.
-//! - **Strict B4 Correlation**: Rejects duplicate or missing/empty native `tool_calls[].id`
-//!   fail-closed before emitting `ToolCallProposed` or `Completed`.
+//! - **Strict B4 Correlation**: Rejects duplicate, conflicting or missing/empty native
+//!   `tool_calls[].id` fail-closed before emitting `ToolCallProposed` or `Completed`.
+//! - **Refusal Isolation**: A refused or content-filtered turn returns no content, tool calls
+//!   or replay attachments.
+//! - **Error Text**: Upstream error text is scrubbed of credential patterns and size limited.
 //! - **Brokered Generation Stats**: Queries `/api/v1/generation?id={gen_id}` with strict
 //!   query/path injection rejection.
 
@@ -26,6 +29,7 @@ pub mod error;
 pub mod generation;
 pub mod parse;
 pub mod provider;
+mod scrub;
 
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
