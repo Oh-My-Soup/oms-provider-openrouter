@@ -29,7 +29,6 @@ pub mod error;
 pub mod generation;
 pub mod parse;
 pub mod provider;
-mod scrub;
 
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
@@ -55,7 +54,7 @@ pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
     OpenRouterCallCorrelation, OpenRouterReplayPayload, OpenRouterTurnOutcome, ParseContext,
-    ThinkSplitChunk, ThinkTagStreamSplitter, ThinkingCallback, Utf8SseDecoder, is_sse_response,
+    ThinkSplitChunk, ThinkTagStreamSplitter, ThinkingCallback, is_sse_response,
     parse_openrouter_body, parse_openrouter_inline_cost, parse_openrouter_sse_chunks,
     parse_openrouter_stream, parse_openrouter_stream_with_callback, parse_token_usage,
     strip_leading_think_tags,

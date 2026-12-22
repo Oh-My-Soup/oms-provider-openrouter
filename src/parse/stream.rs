@@ -1,0 +1,344 @@
+//! Entry points for SSE and JSON responses, and the state they collect.
+
+use std::{collections::BTreeMap, iter};
+
+use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
+use oms_provider_support::{
+    SseDecoder, ThinkTagStreamSplitter, ThinkingCallback, parse_chat_token_usage,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use super::{
+    OpenRouterTurnOutcome, ParseContext, delta::ingest_delta_or_message,
+    finish::finalize_openrouter_turn,
+};
+use crate::{
+    config::LogicalCallIdAllocator,
+    error::{ERROR_FORMAT, OpenRouterError},
+};
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingToolCall {
+    pub(super) logical_call_id: LogicalCallId,
+    pub(super) raw_call_id: Option<String>,
+    pub(super) tool_name: String,
+    pub(super) arguments_buf: String,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct OpenRouterStreamAccumulator {
+    acknowledged: bool,
+    pub(super) response_id: Option<String>,
+    pub(super) upstream_provider: Option<String>,
+    pub(super) finish_reason_raw: Option<String>,
+    pub(super) native_finish_reason: Option<String>,
+    pub(super) usage: Option<TokenUsage>,
+    pub(super) inline_cost_usd: Option<f64>,
+    pub(super) reasoning_buf: String,
+    pub(super) reasoning_details: Vec<Value>,
+    pub(super) text_buf: String,
+    pub(super) think_splitter: ThinkTagStreamSplitter,
+    pub(super) tool_calls: BTreeMap<usize, PendingToolCall>,
+    pub(super) refusal_buf: String,
+    pub(super) had_refusal: bool,
+    seen_any_frame: bool,
+    pub(super) keepalive_comments_seen: usize,
+}
+
+/// Parse an `OpenRouter` SSE stream split across arbitrary raw byte chunks (safely handling
+/// multi-byte UTF-8 sequences split across chunk boundaries and `: OPENROUTER PROCESSING`
+/// keep-alive comments).
+pub async fn parse_openrouter_sse_chunks<'a, I>(
+    chunks: I,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<OpenRouterTurnOutcome, OpenRouterError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut decoder = SseDecoder::new();
+    let mut acc = OpenRouterStreamAccumulator::default();
+    let mut done = false;
+
+    for chunk in chunks {
+        decoder.push(chunk);
+        // The whole chunk is decoded first, so invalid bytes in it fail before any event is sent.
+        let frames =
+            iter::from_fn(|| decoder.next_frame().transpose()).collect::<Result<Vec<_>, _>>()?;
+        for frame in frames {
+            if process_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
+                .await?
+            {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            break;
+        }
+    }
+
+    if !done {
+        if let Some(frame) = decoder.finish()? {
+            process_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb).await?;
+        }
+    }
+
+    acc.keepalive_comments_seen = decoder.comments_seen();
+
+    if !acc.seen_any_frame {
+        return Err(OpenRouterError::MalformedResponse(
+            "OpenRouter SSE stream contained zero data frames".to_owned(),
+        ));
+    }
+
+    finalize_openrouter_turn(acc, ctx, event_tx, thinking_cb).await
+}
+
+/// Parse a complete `OpenRouter` SSE byte payload.
+pub async fn parse_openrouter_stream(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+    parse_openrouter_sse_chunks(iter::once(sse_bytes), ctx, id_alloc, event_tx, None).await
+}
+
+/// Parse a complete `OpenRouter` SSE byte payload with an optional live [`ThinkingCallback`].
+pub async fn parse_openrouter_stream_with_callback(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+    parse_openrouter_sse_chunks(iter::once(sse_bytes), ctx, id_alloc, event_tx, thinking_cb).await
+}
+
+/// Parse a non-streaming `OpenRouter` JSON response (`application/json`).
+pub async fn parse_openrouter_body(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
+        OpenRouterError::MalformedResponse(format!(
+            "invalid OpenRouter JSON response body: {error}"
+        ))
+    })?;
+
+    if !payload.is_object() {
+        return Err(OpenRouterError::MalformedResponse(
+            "expected top-level JSON object for OpenRouter body".to_owned(),
+        ));
+    }
+
+    if payload.get("error").is_some_and(|error| !error.is_null()) {
+        let (code, message) = ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter API error");
+        return Err(OpenRouterError::ProviderError { code, message });
+    }
+
+    let mut acc = OpenRouterStreamAccumulator {
+        seen_any_frame: true,
+        ..OpenRouterStreamAccumulator::default()
+    };
+
+    ingest_chunk_object(&payload, &mut acc, ctx, id_alloc, event_tx, thinking_cb).await?;
+    finalize_openrouter_turn(acc, ctx, event_tx, thinking_cb).await
+}
+
+async fn process_sse_frame(
+    raw_data: &str,
+    acc: &mut OpenRouterStreamAccumulator,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<bool, OpenRouterError> {
+    let trimmed = raw_data.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if trimmed == "[DONE]" {
+        acc.seen_any_frame = true;
+        return Ok(true);
+    }
+
+    let payload: Value = serde_json::from_str(trimmed).map_err(|error| {
+        OpenRouterError::MalformedResponse(format!("invalid OpenRouter SSE JSON frame: {error}"))
+    })?;
+    acc.seen_any_frame = true;
+
+    // Mid-stream OpenRouter HTTP 200 SSE error framing, e.g.:
+    // `data: {"error": {"code": 402, "message": "Insufficient credits"}}`
+    if payload.get("error").is_some_and(|error| !error.is_null()) {
+        let (code, message) =
+            ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter mid-stream error");
+        return Err(OpenRouterError::ProviderError { code, message });
+    }
+
+    ingest_chunk_object(&payload, acc, ctx, id_alloc, event_tx, thinking_cb).await?;
+    Ok(false)
+}
+
+async fn ingest_chunk_object(
+    payload: &Value,
+    acc: &mut OpenRouterStreamAccumulator,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<(), OpenRouterError> {
+    if acc.response_id.is_none() {
+        if let Some(id) = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        {
+            acc.response_id = Some(id.to_owned());
+        }
+    }
+    if acc.upstream_provider.is_none() {
+        if let Some(provider_name) = payload
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        {
+            acc.upstream_provider = Some(provider_name.to_owned());
+        }
+    }
+
+    ensure_acknowledged(acc, ctx, event_tx).await?;
+
+    if let Some(usage_val) = payload.get("usage") {
+        if let Some(usage) = parse_chat_token_usage(usage_val) {
+            acc.usage = Some(usage);
+        }
+        if let Some(cost) = parse_openrouter_inline_cost(usage_val) {
+            acc.inline_cost_usd = Some(cost);
+        }
+    }
+
+    if let Some(choices) = payload.get("choices").and_then(Value::as_array) {
+        if let Some(choice) = choices.first() {
+            if choice.get("error").is_some_and(|error| !error.is_null()) {
+                let (code, message) =
+                    ERROR_FORMAT.read_error(choice.get("error"), "OpenRouter choice error");
+                return Err(OpenRouterError::ProviderError { code, message });
+            }
+
+            if let Some(fr) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.trim().is_empty())
+            {
+                acc.finish_reason_raw = Some(fr.to_owned());
+            }
+
+            if let Some(nfr) = choice
+                .get("native_finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.trim().is_empty())
+            {
+                acc.native_finish_reason = Some(nfr.to_owned());
+            }
+
+            if let Some(usage_val) = choice.get("usage") {
+                if let Some(usage) = parse_chat_token_usage(usage_val) {
+                    acc.usage = Some(usage);
+                }
+                if let Some(cost) = parse_openrouter_inline_cost(usage_val) {
+                    acc.inline_cost_usd = Some(cost);
+                }
+            }
+
+            if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {
+                ingest_delta_or_message(acc, delta, id_alloc, event_tx, thinking_cb).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Extract `OpenRouter`'s authoritative inline cost (`usage.cost`, plus BYOK
+/// `cost_details.upstream_inference_cost` when `is_byok == true`, faithful to upstream
+/// `applyProviderReportedCost`).
+pub fn parse_openrouter_inline_cost(val: &Value) -> Option<f64> {
+    if !val.is_object() {
+        return None;
+    }
+    let raw_cost = val
+        .get("cost")
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0);
+
+    if val.get("is_byok").and_then(Value::as_bool) == Some(true) {
+        let upstream = val
+            .pointer("/cost_details/upstream_inference_cost")
+            .and_then(Value::as_f64)
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
+        if let Some(up) = upstream {
+            return Some(raw_cost.unwrap_or(0.0) + up);
+        }
+    }
+
+    raw_cost
+}
+
+pub(super) async fn emit_thinking_delta(
+    acc: &mut OpenRouterStreamAccumulator,
+    delta: &str,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<(), OpenRouterError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    acc.reasoning_buf.push_str(delta);
+    if let Some(cb) = thinking_cb {
+        cb(delta);
+    }
+    send_event(
+        event_tx,
+        ProviderEvent::ReasoningDelta {
+            delta: delta.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn ensure_acknowledged(
+    acc: &mut OpenRouterStreamAccumulator,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), OpenRouterError> {
+    if !acc.acknowledged {
+        acc.acknowledged = true;
+        send_event(
+            event_tx,
+            ProviderEvent::RequestAcknowledged {
+                response_id: acc.response_id.clone(),
+                acknowledged_at_unix_ms: ctx.now_unix_ms,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn send_event(
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    event: ProviderEvent,
+) -> Result<(), OpenRouterError> {
+    event_tx
+        .send(event)
+        .await
+        .map_err(|_| OpenRouterError::StreamReceiverClosed)
+}

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::HttpBrokerRequest;
+use oms_provider_support::scrub_error_label;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,10 +13,7 @@ use url::Url;
 
 use crate::{
     config::{EpochSnapshot, OpenRouterConfig},
-    error::OpenRouterError,
-    parse::extract_error_fields,
-    provider::parse_http_error_excerpt,
-    scrub::scrub_error_label,
+    error::{ERROR_FORMAT, OpenRouterError},
 };
 
 /// Maximum permitted length in bytes for an `OpenRouter` generation ID.
@@ -140,7 +138,7 @@ pub fn parse_generation_stats_body(
 
     if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) =
-            extract_error_fields(payload.get("error"), "OpenRouter generation query error");
+            ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter generation query error");
         return Err(OpenRouterError::ProviderError { code, message });
     }
 
@@ -220,7 +218,7 @@ pub async fn fetch_generation_stats(
         .map_err(OpenRouterError::Broker)?;
 
     if !(200..300).contains(&http_resp.status) {
-        let (provider_code, body_excerpt) = parse_http_error_excerpt(&http_resp.body);
+        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
         return Err(OpenRouterError::HttpStatus {
             status: http_resp.status,
             provider_code,
