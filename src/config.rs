@@ -1,4 +1,4 @@
-//! OpenRouter routing, attribution, reasoning, cache-control, and security configuration
+//! `OpenRouter` routing, attribution, reasoning, cache-control, and security configuration
 //! (RFC-0001 §2.2, §4.3, §4.4 Slot 1, R19, B5).
 
 use std::{
@@ -28,13 +28,13 @@ pub const PROVIDER_VERSION: &str = "0.1.0";
 /// API family tag embedded in [`ReplayCompatibilityKey`].
 pub const OPENROUTER_API_FAMILY: &str = "openrouter_chat_completions";
 
-/// Default OpenRouter API v1 base URL.
+/// Default `OpenRouter` API v1 base URL.
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-/// Default OpenRouter Chat Completions endpoint URL.
+/// Default `OpenRouter` Chat Completions endpoint URL.
 pub const DEFAULT_OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 
-/// Default OpenRouter generation metadata endpoint URL (without `?id=...`).
+/// Default `OpenRouter` generation metadata endpoint URL (without `?id=...`).
 pub const DEFAULT_OPENROUTER_GENERATION_ENDPOINT: &str = "https://openrouter.ai/api/v1/generation";
 
 /// Default model compatibility class for [`ReplayCompatibilityKey`].
@@ -46,7 +46,7 @@ pub const DEFAULT_ENCODING_REV: &str = "openrouter-v1";
 /// Default per-request HTTP timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
-/// Resolve a base URL or full endpoint into the canonical OpenRouter `/chat/completions` URL.
+/// Resolve a base URL or full endpoint into the canonical `OpenRouter` `/chat/completions` URL.
 pub fn resolve_openrouter_chat_endpoint(base_or_endpoint: &str) -> String {
     let trimmed = base_or_endpoint.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -61,7 +61,7 @@ pub fn resolve_openrouter_chat_endpoint(base_or_endpoint: &str) -> String {
     }
 }
 
-/// Resolve a chat endpoint or base URL into the canonical OpenRouter `/generation` URL.
+/// Resolve a chat endpoint or base URL into the canonical `OpenRouter` `/generation` URL.
 pub fn resolve_openrouter_generation_endpoint(chat_or_base_url: &str) -> String {
     let trimmed = chat_or_base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -78,7 +78,7 @@ pub fn resolve_openrouter_generation_endpoint(chat_or_base_url: &str) -> String 
     }
 }
 
-/// OpenRouter upstream provider data collection policy (`provider.data_collection`).
+/// `OpenRouter` upstream provider data collection policy (`provider.data_collection`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DataCollectionPolicy {
@@ -101,7 +101,7 @@ impl fmt::Display for DataCollectionPolicy {
     }
 }
 
-/// OpenRouter provider routing sort preference (`provider.sort`).
+/// `OpenRouter` provider routing sort preference (`provider.sort`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderSort {
@@ -126,7 +126,7 @@ impl fmt::Display for ProviderSort {
     }
 }
 
-/// Typed OpenRouter upstream provider routing preferences emitted under top-level `"provider"`.
+/// Typed `OpenRouter` upstream provider routing preferences emitted under top-level `"provider"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenRouterProviderPreferences {
     /// Ordered list of preferred provider slugs to try first.
@@ -138,7 +138,7 @@ pub struct OpenRouterProviderPreferences {
     /// Denylist of provider slugs to exclude.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore: Vec<String>,
-    /// Whether OpenRouter may fall back to alternative providers if preferred ones fail.
+    /// Whether `OpenRouter` may fall back to alternative providers if preferred ones fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_fallbacks: Option<bool>,
     /// Require upstream providers to support every parameter included in the request.
@@ -238,11 +238,15 @@ const fn default_true() -> bool {
 /// Strictly holds an opaque [`SecretHandleId`] (redacted in [`fmt::Debug`]) rather than raw
 /// API keys or bearer tokens, and defaults to [`RedirectPolicy::DenyAll`] (RFC-0001 R19, B5).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public fields that are independent request options and part of the serialized form"
+)]
 pub struct OpenRouterConfig {
-    /// Target OpenRouter Chat Completions endpoint URL
+    /// Target `OpenRouter` Chat Completions endpoint URL
     /// (default: `https://openrouter.ai/api/v1/chat/completions`).
     pub endpoint_url: String,
-    /// Optional explicit OpenRouter generation metadata endpoint URL
+    /// Optional explicit `OpenRouter` generation metadata endpoint URL
     /// (defaults to deriving `/generation` from `endpoint_url`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_endpoint_url: Option<String>,
@@ -252,13 +256,13 @@ pub struct OpenRouterConfig {
     pub account_affinity: ProviderAccountAffinity,
     /// Opaque host-brokered secret handle (NEVER raw API key bytes; redacted in `Debug`).
     pub secret_handle: SecretHandleId,
-    /// Optional OpenRouter upstream provider routing preferences (`"provider"`).
+    /// Optional `OpenRouter` upstream provider routing preferences (`"provider"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_preferences: Option<OpenRouterProviderPreferences>,
     /// Optional fallback model slugs emitted under `"models"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_models: Vec<String>,
-    /// Optional OpenRouter prompt transforms (e.g. `["middle-out"]`).
+    /// Optional `OpenRouter` prompt transforms (e.g. `["middle-out"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transforms: Vec<String>,
     /// Optional attribution URL sent via the `HTTP-Referer` request header.
@@ -267,14 +271,14 @@ pub struct OpenRouterConfig {
     /// Optional application title sent via the `X-Title` request header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_title: Option<String>,
-    /// Optional OpenRouter reasoning effort (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"none"`).
+    /// Optional `OpenRouter` reasoning effort (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// Optional OpenRouter `reasoning.exclude` flag.
+    /// Optional `OpenRouter` `reasoning.exclude` flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_exclude: Option<bool>,
     /// When `true`, injects Anthropic `cache_control: { "type": "ephemeral" }` breakpoints
-    /// on Anthropic models routed through OpenRouter (`anthropic/claude-*`).
+    /// on Anthropic models routed through `OpenRouter` (`anthropic/claude-*`).
     #[serde(default)]
     pub enable_anthropic_cache_control: bool,
     /// Strip historical thinking blocks when replaying prior assistant turns (default `true`).
@@ -305,6 +309,10 @@ pub struct OpenRouterConfig {
     pub include_usage: bool,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "instructions_override is prompt text and is not printed"
+)]
 impl fmt::Debug for OpenRouterConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenRouterConfig")
@@ -337,7 +345,7 @@ impl fmt::Debug for OpenRouterConfig {
 }
 
 impl OpenRouterConfig {
-    /// Construct a configuration targeting the default OpenRouter endpoint
+    /// Construct a configuration targeting the default `OpenRouter` endpoint
     /// (`https://openrouter.ai/api/v1/chat/completions`) with secure defaults
     /// (`RedirectPolicy::DenyAll`, SSE streaming enabled, opaque [`SecretHandleId`]).
     pub fn new(
@@ -394,7 +402,7 @@ impl OpenRouterConfig {
             .generation_endpoint_url
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|url| !url.is_empty())
         {
             Some(explicit) => resolve_openrouter_generation_endpoint(explicit),
             None => resolve_openrouter_generation_endpoint(&self.endpoint_url),
@@ -565,8 +573,9 @@ fn validate_http_url(field: &str, raw: &str) -> Result<(), OpenRouterError> {
             "{field} must not be empty"
         )));
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| OpenRouterError::InvalidConfig(format!("{field} is not a valid URL: {e}")))?;
+    let parsed = Url::parse(trimmed).map_err(|error| {
+        OpenRouterError::InvalidConfig(format!("{field} is not a valid URL: {error}"))
+    })?;
     match parsed.scheme() {
         "https" | "http" => {}
         other => {
@@ -589,7 +598,10 @@ fn validate_http_url(field: &str, raw: &str) -> Result<(), OpenRouterError> {
 }
 
 fn validate_header_value(field: &str, value: &str) -> Result<(), OpenRouterError> {
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if value
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
         return Err(OpenRouterError::InvalidConfig(format!(
             "{field} contains forbidden header control characters"
         )));
@@ -640,6 +652,10 @@ impl EpochProvider for StaticEpochProvider {
 
 /// Thread-safe mutable epoch provider suitable for live runtime integration.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "field names mirror those of EpochSnapshot"
+)]
 pub struct AtomicEpochProvider {
     lease_epoch: AtomicU64,
     policy_epoch: AtomicU64,
@@ -694,8 +710,9 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 

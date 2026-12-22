@@ -1,4 +1,4 @@
-//! `oms-provider-openrouter` — OpenRouter Unified Gateway Provider for OMS v2 (Slot 1,
+//! `oms-provider-openrouter` — `OpenRouter` Unified Gateway Provider for OMS v2 (Slot 1,
 //! RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 //!
 //! # Key Guarantees
@@ -6,7 +6,7 @@
 //! - **Brokered HTTP & Credential Isolation (`R19`, `B5`)**: Uses exclusively
 //!   [`oms_sdk::HttpCredentialBroker`] + opaque [`oms_contracts::SecretHandleId`]
 //!   with redacted `Debug` output and [`oms_contracts::RedirectPolicy::DenyAll`] by default.
-//! - **OpenRouter Routing & Attribution**: Typed `provider` routing preferences,
+//! - **`OpenRouter` Routing & Attribution**: Typed `provider` routing preferences,
 //!   fallback `models`, `transforms`, `reasoning: { effort, exclude }`, `HTTP-Referer` /
 //!   `X-Title` headers, and Anthropic `cache_control: { type: "ephemeral" }` breakpoints.
 //! - **Chunk-Safe Multi-Byte UTF-8 SSE Streaming & Keep-Alive Handling**: Ignores

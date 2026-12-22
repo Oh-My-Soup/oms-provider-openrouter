@@ -1,4 +1,4 @@
-//! Brokered OpenRouter `/api/v1/generation?id={gen_id}` metadata client with strict
+//! Brokered `OpenRouter` `/api/v1/generation?id={gen_id}` metadata client with strict
 //! query/path injection rejection (faithful to upstream `openrouter-generation.ts` and
 //! RFC-0001 R19 / B5).
 
@@ -16,7 +16,7 @@ use crate::{
     parse::extract_error_fields,
 };
 
-/// Maximum permitted length in bytes for an OpenRouter generation ID.
+/// Maximum permitted length in bytes for an `OpenRouter` generation ID.
 pub const MAX_GENERATION_ID_LEN: usize = 256;
 
 /// Typed generation billing, latency, and token telemetry returned by
@@ -37,7 +37,7 @@ pub struct OpenRouterGenerationStats {
     pub native_finish_reason: Option<String>,
 }
 
-/// Strictly validate an OpenRouter generation identifier before embedding it into the
+/// Strictly validate an `OpenRouter` generation identifier before embedding it into the
 /// `/api/v1/generation?id={gen_id}` query string.
 ///
 /// Rejects empty strings, whitespace, control characters, path traversal (`..`, `/`, `\`),
@@ -62,7 +62,7 @@ pub fn validate_generation_id(gen_id: &str) -> Result<&str, OpenRouterError> {
     }
     if !gen_id
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
         return Err(OpenRouterError::InvalidGenerationId(format!(
             "generation ID `{gen_id}` contains forbidden query/path characters; only [A-Za-z0-9._:-] permitted"
@@ -82,9 +82,9 @@ pub fn build_generation_stats_request(
     let validated_id = validate_generation_id(gen_id)?;
 
     let base_endpoint = config.resolved_generation_endpoint();
-    let mut parsed_url = Url::parse(&base_endpoint).map_err(|e| {
+    let mut parsed_url = Url::parse(&base_endpoint).map_err(|error| {
         OpenRouterError::InvalidConfig(format!(
-            "invalid OpenRouter generation endpoint `{base_endpoint}`: {e}"
+            "invalid OpenRouter generation endpoint `{base_endpoint}`: {error}"
         ))
     })?;
     parsed_url.set_query(None);
@@ -96,7 +96,7 @@ pub fn build_generation_stats_request(
         .http_referer
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|referer| !referer.is_empty())
     {
         headers.insert("HTTP-Referer".to_owned(), referer.to_owned());
     }
@@ -104,7 +104,7 @@ pub fn build_generation_stats_request(
         .app_title
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|title| !title.is_empty())
     {
         headers.insert("X-Title".to_owned(), title.to_owned());
     }
@@ -125,16 +125,18 @@ pub fn build_generation_stats_request(
     })
 }
 
-/// Parse an OpenRouter `/api/v1/generation` JSON response body and verify `data.id == expected_id`.
+/// Parse an `OpenRouter` `/api/v1/generation` JSON response body and verify `data.id == expected_id`.
 pub fn parse_generation_stats_body(
     json_bytes: &[u8],
     expected_id: &str,
 ) -> Result<OpenRouterGenerationStats, OpenRouterError> {
-    let payload: Value = serde_json::from_slice(json_bytes).map_err(|e| {
-        OpenRouterError::MalformedResponse(format!("invalid generation metadata JSON body: {e}"))
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
+        OpenRouterError::MalformedResponse(format!(
+            "invalid generation metadata JSON body: {error}"
+        ))
     })?;
 
-    if payload.get("error").is_some_and(|e| !e.is_null()) {
+    if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) =
             extract_error_fields(payload.get("error"), "OpenRouter generation query error");
         return Err(OpenRouterError::ProviderError { code, message });
@@ -151,7 +153,7 @@ pub fn parse_generation_stats_body(
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|id| !id.is_empty())
         .ok_or_else(|| {
             OpenRouterError::MalformedResponse(
                 "OpenRouter generation metadata missing non-empty `data.id`".to_owned(),
@@ -168,7 +170,7 @@ pub fn parse_generation_stats_body(
         .get("total_cost")
         .or_else(|| obj.get("total_cost_usd"))
         .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0);
+        .filter(|cost| cost.is_finite() && *cost >= 0.0);
 
     let latency_ms = obj
         .get("latency_ms")
@@ -225,13 +227,18 @@ pub async fn fetch_generation_stats(
     parse_generation_stats_body(&http_resp.body, validated_id)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the float is finite and non-negative, and `as` saturates at u64::MAX"
+)]
 fn parse_u64_or_rounded_f64(val: &Value) -> Option<u64> {
-    if let Some(u) = val.as_u64() {
-        return Some(u);
+    if let Some(integer) = val.as_u64() {
+        return Some(integer);
     }
     val.as_f64()
-        .filter(|f| f.is_finite() && *f >= 0.0)
-        .map(|f| f.round() as u64)
+        .filter(|float| float.is_finite() && *float >= 0.0)
+        .map(|float| float.round() as u64)
 }
 
 fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
@@ -247,15 +254,19 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
     (None, truncate_utf8(text.trim(), 512))
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
     let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = s[..end].to_owned();
+    #[expect(
+        clippy::string_slice,
+        reason = "`end` is below the length and walked back to a char boundary"
+    )]
+    let mut out = text[..end].to_owned();
     out.push_str("...");
     out
 }

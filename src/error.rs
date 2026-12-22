@@ -42,7 +42,7 @@ pub enum OpenRouterError {
     #[error("checked identifier overflow: {0}")]
     IdOverflow(String),
 
-    /// Invalid OpenRouter provider configuration or forbidden redirect policy.
+    /// Invalid `OpenRouter` provider configuration or forbidden redirect policy.
     #[error("invalid OpenRouter provider config: {0}")]
     InvalidConfig(String),
 
@@ -58,7 +58,7 @@ pub enum OpenRouterError {
         body_excerpt: String,
     },
 
-    /// OpenRouter emitted an explicit error object (including mid-stream HTTP 200 SSE
+    /// `OpenRouter` emitted an explicit error object (including mid-stream HTTP 200 SSE
     /// `{"error": {"code": 402, "message": "..."}}` frames).
     #[error("OpenRouter provider error (code={code:?}): {message}")]
     ProviderError {

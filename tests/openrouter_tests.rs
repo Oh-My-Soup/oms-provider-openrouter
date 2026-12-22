@@ -2,6 +2,7 @@
 //! R9–R11, R19, B4, B5).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     collections::BTreeMap,
@@ -69,9 +70,9 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut content_length = 0usize;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((name, value)) = line.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_owned();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
             }
@@ -318,19 +319,21 @@ async fn live_streaming_keepalive_reasoning_tool_calls_cost_and_turn2_replay() {
     let tc = &outcome1.turn.tool_calls[0];
     assert_eq!(tc.tool_name, "read_file");
     assert_eq!(
-        tc.provider_call_id.as_ref().map(|id| id.as_str()),
+        tc.provider_call_id
+            .as_ref()
+            .map(oms_contracts::ProviderCallId::as_str),
         Some("call_or_001")
     );
     assert_eq!(tc.arguments_json, json!({ "path": "Cargo.toml" }));
 
-    assert!(events1.iter().any(|e| matches!(
-        e,
+    assert!(events1.iter().any(|event| matches!(
+        event,
         ProviderEvent::ReasoningDelta { delta } if delta == "Inspecting Cargo.toml first."
     )));
     assert!(
         events1
             .iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
     );
 
     // --- Turn 2: Tool Result Replay ---
@@ -377,8 +380,8 @@ async fn live_streaming_keepalive_reasoning_tool_calls_cost_and_turn2_replay() {
         .expect("turn 2 succeeds");
 
     assert_eq!(outcome2.turn.finish_reason, ProviderFinishReason::Stop);
-    assert!(outcome2.turn.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(outcome2.turn.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Text { text } if text == "Package is oms-provider-openrouter."
     )));
 
@@ -861,7 +864,7 @@ async fn b5_http_302_redirect_rejected_fail_closed_with_zero_secret_leakage() {
     let trap_hits_clone = Arc::clone(&trap_hits);
 
     let trap_task = tokio::spawn(async move {
-        if let Ok((mut s, _)) = tokio::time::timeout(
+        if let Ok((mut trap_stream, _)) = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             trap_listener.accept(),
         )
@@ -869,8 +872,8 @@ async fn b5_http_302_redirect_rejected_fail_closed_with_zero_secret_leakage() {
         .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ok")))
         {
             trap_hits_clone.fetch_add(1, Ordering::SeqCst);
-            let _ = read_http_request(&mut s).await;
-            let _ = s
+            let _ = read_http_request(&mut trap_stream).await;
+            let _ = trap_stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .await;
         }
@@ -1004,12 +1007,12 @@ async fn multibyte_utf8_split_across_sse_chunks_and_inline_think_tags() {
     assert_eq!(streamed_reasoning, "分析中🦀東京テスト✨");
     assert_eq!(streamed_text, "こんにちは🦀 café 🚀!");
     assert_eq!(outcome.turn.finish_reason, ProviderFinishReason::Stop);
-    assert!(outcome.turn.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(outcome.turn.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Reasoning { text, .. } if text == "分析中🦀東京テスト✨"
     )));
-    assert!(outcome.turn.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(outcome.turn.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Text { text } if text == "こんにちは🦀 café 🚀!"
     )));
 
@@ -1059,8 +1062,8 @@ async fn multibyte_utf8_split_across_sse_chunks_and_inline_think_tags() {
         .await
         .expect("live chunked multi-byte UTF-8 SSE must succeed");
     server_task.await.expect("server join");
-    assert!(live_res.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(live_res.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Text { text } if text == "こんにちは🦀 café 🚀!"
     )));
 }

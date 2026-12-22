@@ -1,6 +1,6 @@
-//! OpenRouter SSE streaming parser with chunk-safe multi-byte UTF-8 reassembly,
-//! `: OPENROUTER PROCESSING` keep-alive handling, `delta.reasoning` / `delta.reasoning_details`
-//! + inline `<think>...</think>` splitting, inline `usage.cost` & `cached_tokens`,
+//! `OpenRouter` SSE streaming parser with chunk-safe multi-byte UTF-8 reassembly,
+//! `: OPENROUTER PROCESSING` keep-alive handling, `delta.reasoning` / `delta.reasoning_details` +
+//! inline `<think>...</think>` splitting, inline `usage.cost` & `cached_tokens`,
 //! mid-stream `{"error": ...}` framing, and RFC-0001 B4 tool-call correlation enforcement.
 
 use std::{
@@ -47,7 +47,7 @@ pub struct OpenRouterCallCorrelation {
     pub tool_name: String,
 }
 
-/// Durable payload hashed to derive [`ReplayAttachment::payload_ref`] for OpenRouter turns.
+/// Durable payload hashed to derive [`ReplayAttachment::payload_ref`] for `OpenRouter` turns.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenRouterReplayPayload {
     pub response_id: Option<String>,
@@ -74,9 +74,9 @@ pub struct OpenRouterReplayPayload {
 pub struct OpenRouterTurnOutcome {
     /// Canonical OMS v2 provider turn result.
     pub turn: ProviderTurnResult,
-    /// Authoritative inline cost reported by OpenRouter `usage.cost` (including BYOK upstream cost).
+    /// Authoritative inline cost reported by `OpenRouter` `usage.cost` (including BYOK upstream cost).
     pub inline_cost_usd: Option<f64>,
-    /// Upstream provider name reported by OpenRouter (`chunk.provider`).
+    /// Upstream provider name reported by `OpenRouter` (`chunk.provider`).
     pub upstream_provider: Option<String>,
     /// Native upstream finish reason reported on the choice (`choice.native_finish_reason`).
     pub native_finish_reason: Option<String>,
@@ -89,9 +89,9 @@ pub struct OpenRouterTurnOutcome {
 /// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
 /// versus non-streaming JSON fallback.
 pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-type") {
-            let lower = v.to_ascii_lowercase();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            let lower = value.to_ascii_lowercase();
             if lower.contains("text/event-stream") {
                 return true;
             }
@@ -150,32 +150,35 @@ impl Utf8SseDecoder {
         };
 
         let mut offset = 0usize;
-        while offset < slice.len() {
-            match std::str::from_utf8(&slice[offset..]) {
-                Ok(valid) => {
-                    self.ingest_str(valid, &mut frames);
-                    offset = slice.len();
-                }
+        let mut remaining = slice;
+        if !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(valid) => self.ingest_str(valid, &mut frames),
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        let valid_str = std::str::from_utf8(&slice[offset..offset + valid_up_to])
-                            .map_err(|e| {
+                        let (valid_bytes, rest) =
+                            remaining.split_at_checked(valid_up_to).ok_or_else(|| {
+                                OpenRouterError::MalformedResponse(
+                                    "UTF-8 validation error: valid prefix exceeds chunk".to_owned(),
+                                )
+                            })?;
+                        let valid_str = std::str::from_utf8(valid_bytes).map_err(|error| {
                             OpenRouterError::MalformedResponse(format!(
-                                "UTF-8 validation error: {e}"
+                                "UTF-8 validation error: {error}"
                             ))
                         })?;
                         self.ingest_str(valid_str, &mut frames);
                         offset += valid_up_to;
+                        remaining = rest;
                     }
-                    if err.error_len().is_none() {
-                        // Incomplete multi-byte UTF-8 sequence split at chunk boundary: carry over.
-                        self.pending_utf8.extend_from_slice(&slice[offset..]);
-                        break;
+                    if err.error_len().is_some() {
+                        return Err(OpenRouterError::MalformedResponse(format!(
+                            "SSE stream contains invalid UTF-8 byte sequence at offset {offset}"
+                        )));
                     }
-                    return Err(OpenRouterError::MalformedResponse(format!(
-                        "SSE stream contains invalid UTF-8 byte sequence at offset {offset}"
-                    )));
+                    // Incomplete multi-byte UTF-8 sequence split at chunk boundary: carry over.
+                    self.pending_utf8.extend_from_slice(remaining);
                 }
             }
         }
@@ -347,10 +350,9 @@ impl ThinkTagStreamSplitter {
 
                     if THINK_OPEN_TAG.starts_with(trimmed) {
                         if ws_len > MAX_LEADING_WS_HOLDBACK {
-                            let prefix_copy = trimmed.to_owned();
-                            out.text_delta.push_str(&self.buf[..ws_len]);
-                            self.buf.clear();
-                            self.buf.push_str(&prefix_copy);
+                            let prefix = self.buf.split_off(ws_len);
+                            out.text_delta.push_str(&self.buf);
+                            self.buf = prefix;
                         }
                         break;
                     }
@@ -388,28 +390,24 @@ impl ThinkTagStreamSplitter {
 
     fn process_in_think(&mut self, incoming: &str, out: &mut ThinkSplitChunk) {
         self.buf.push_str(incoming);
-        if let Some(close_idx) = self.buf.find(THINK_CLOSE_TAG) {
-            if close_idx > 0 {
-                out.thinking_delta.push_str(&self.buf[..close_idx]);
-            }
-            let after_close = self.buf[close_idx + THINK_CLOSE_TAG.len()..].to_owned();
-            self.buf.clear();
+        if let Some((thinking, after_close)) = self.buf.split_once(THINK_CLOSE_TAG) {
+            out.thinking_delta.push_str(thinking);
             self.state = SplitterState::SkipPostThinkNewlines;
             let stripped = after_close.trim_start_matches(['\r', '\n']);
             if !stripped.is_empty() {
                 self.state = SplitterState::Visible;
                 out.text_delta.push_str(stripped);
             }
+            self.buf.clear();
             return;
         }
 
         let holdback = longest_close_tag_prefix_suffix(&self.buf);
         let emit_end = self.buf.len() - holdback;
         if emit_end > 0 {
-            out.thinking_delta.push_str(&self.buf[..emit_end]);
-            let tail = self.buf[emit_end..].to_owned();
-            self.buf.clear();
-            self.buf.push_str(&tail);
+            let tail = self.buf.split_off(emit_end);
+            out.thinking_delta.push_str(&self.buf);
+            self.buf = tail;
         }
     }
 
@@ -435,13 +433,15 @@ impl ThinkTagStreamSplitter {
     }
 }
 
-fn longest_close_tag_prefix_suffix(s: &str) -> usize {
+fn longest_close_tag_prefix_suffix(text: &str) -> usize {
     let close_bytes = THINK_CLOSE_TAG.as_bytes();
-    let max_k = s.len().min(close_bytes.len() - 1);
-    for k in (1..=max_k).rev() {
-        let split_at = s.len() - k;
-        if s.is_char_boundary(split_at) && s.as_bytes()[split_at..] == close_bytes[..k] {
-            return k;
+    let max_len = text.len().min(close_bytes.len() - 1);
+    for suffix_len in (1..=max_len).rev() {
+        let split_at = text.len() - suffix_len;
+        if text.is_char_boundary(split_at)
+            && text.as_bytes().get(split_at..) == close_bytes.get(..suffix_len)
+        {
+            return suffix_len;
         }
     }
     0
@@ -487,7 +487,7 @@ struct OpenRouterStreamAccumulator {
     keepalive_comments_seen: usize,
 }
 
-/// Parse an OpenRouter SSE stream split across arbitrary raw byte chunks (safely handling
+/// Parse an `OpenRouter` SSE stream split across arbitrary raw byte chunks (safely handling
 /// multi-byte UTF-8 sequences split across chunk boundaries and `: OPENROUTER PROCESSING`
 /// keep-alive comments).
 pub async fn parse_openrouter_sse_chunks<'a, I>(
@@ -537,7 +537,7 @@ where
     finalize_openrouter_turn(acc, ctx, event_tx, thinking_cb).await
 }
 
-/// Parse a complete OpenRouter SSE byte payload.
+/// Parse a complete `OpenRouter` SSE byte payload.
 pub async fn parse_openrouter_stream(
     sse_bytes: &[u8],
     ctx: &ParseContext,
@@ -547,7 +547,7 @@ pub async fn parse_openrouter_stream(
     parse_openrouter_sse_chunks(std::iter::once(sse_bytes), ctx, id_alloc, event_tx, None).await
 }
 
-/// Parse a complete OpenRouter SSE byte payload with an optional live [`ThinkingCallback`].
+/// Parse a complete `OpenRouter` SSE byte payload with an optional live [`ThinkingCallback`].
 pub async fn parse_openrouter_stream_with_callback(
     sse_bytes: &[u8],
     ctx: &ParseContext,
@@ -565,7 +565,7 @@ pub async fn parse_openrouter_stream_with_callback(
     .await
 }
 
-/// Parse a non-streaming OpenRouter JSON response (`application/json`).
+/// Parse a non-streaming `OpenRouter` JSON response (`application/json`).
 pub async fn parse_openrouter_body(
     json_bytes: &[u8],
     ctx: &ParseContext,
@@ -573,8 +573,10 @@ pub async fn parse_openrouter_body(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
-    let payload: Value = serde_json::from_slice(json_bytes).map_err(|e| {
-        OpenRouterError::MalformedResponse(format!("invalid OpenRouter JSON response body: {e}"))
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
+        OpenRouterError::MalformedResponse(format!(
+            "invalid OpenRouter JSON response body: {error}"
+        ))
     })?;
 
     if !payload.is_object() {
@@ -583,7 +585,7 @@ pub async fn parse_openrouter_body(
         ));
     }
 
-    if payload.get("error").is_some_and(|e| !e.is_null()) {
+    if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) = extract_error_fields(payload.get("error"), "OpenRouter API error");
         return Err(OpenRouterError::ProviderError { code, message });
     }
@@ -614,14 +616,14 @@ async fn process_sse_frame(
         return Ok(true);
     }
 
-    let payload: Value = serde_json::from_str(trimmed).map_err(|e| {
-        OpenRouterError::MalformedResponse(format!("invalid OpenRouter SSE JSON frame: {e}"))
+    let payload: Value = serde_json::from_str(trimmed).map_err(|error| {
+        OpenRouterError::MalformedResponse(format!("invalid OpenRouter SSE JSON frame: {error}"))
     })?;
     acc.seen_any_frame = true;
 
     // Mid-stream OpenRouter HTTP 200 SSE error framing, e.g.:
     // `data: {"error": {"code": 402, "message": "Insufficient credits"}}`
-    if payload.get("error").is_some_and(|e| !e.is_null()) {
+    if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) =
             extract_error_fields(payload.get("error"), "OpenRouter mid-stream error");
         return Err(OpenRouterError::ProviderError { code, message });
@@ -643,7 +645,7 @@ async fn ingest_chunk_object(
         if let Some(id) = payload
             .get("id")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .filter(|id| !id.trim().is_empty())
         {
             acc.response_id = Some(id.to_owned());
         }
@@ -652,7 +654,7 @@ async fn ingest_chunk_object(
         if let Some(provider_name) = payload
             .get("provider")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .filter(|name| !name.trim().is_empty())
         {
             acc.upstream_provider = Some(provider_name.to_owned());
         }
@@ -671,7 +673,7 @@ async fn ingest_chunk_object(
 
     if let Some(choices) = payload.get("choices").and_then(Value::as_array) {
         if let Some(choice) = choices.first() {
-            if choice.get("error").is_some_and(|e| !e.is_null()) {
+            if choice.get("error").is_some_and(|error| !error.is_null()) {
                 let (code, message) =
                     extract_error_fields(choice.get("error"), "OpenRouter choice error");
                 return Err(OpenRouterError::ProviderError { code, message });
@@ -680,7 +682,7 @@ async fn ingest_chunk_object(
             if let Some(fr) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .filter(|reason| !reason.trim().is_empty())
             {
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
@@ -688,7 +690,7 @@ async fn ingest_chunk_object(
             if let Some(nfr) = choice
                 .get("native_finish_reason")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .filter(|reason| !reason.trim().is_empty())
             {
                 acc.native_finish_reason = Some(nfr.to_owned());
             }
@@ -729,11 +731,11 @@ async fn ingest_delta_or_message(
     let explicit_reasoning = obj
         .get("reasoning")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|reasoning| !reasoning.is_empty())
         .or_else(|| {
             obj.get("reasoning_content")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|reasoning| !reasoning.is_empty())
         });
 
     if let Some(r_delta) = explicit_reasoning {
@@ -757,7 +759,7 @@ async fn ingest_delta_or_message(
                     "reasoning.summary" => detail.get("summary").and_then(Value::as_str),
                     _ => None,
                 };
-                if let Some(text) = fragment.filter(|s| !s.is_empty()) {
+                if let Some(text) = fragment.filter(|piece| !piece.is_empty()) {
                     emit_thinking_delta(acc, text, event_tx, thinking_cb).await?;
                 }
             }
@@ -787,30 +789,30 @@ async fn ingest_delta_or_message(
             let part_type = part.get("type").and_then(Value::as_str).unwrap_or("text");
             match part_type {
                 "thinking" | "reasoning" => {
-                    if let Some(t) = part
+                    if let Some(thinking) = part
                         .get("thinking")
                         .or_else(|| part.get("text"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                        .filter(|thinking| !thinking.is_empty())
                     {
-                        emit_thinking_delta(acc, t, event_tx, thinking_cb).await?;
+                        emit_thinking_delta(acc, thinking, event_tx, thinking_cb).await?;
                     }
                 }
                 "refusal" => {
-                    if let Some(r) = part
+                    if let Some(refusal) = part
                         .get("refusal")
                         .or_else(|| part.get("text"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                        .filter(|refusal| !refusal.is_empty())
                     {
-                        acc.refusal_buf.push_str(r);
+                        acc.refusal_buf.push_str(refusal);
                         acc.had_refusal = true;
                     }
                 }
                 _ => {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            let split = acc.think_splitter.push(t);
+                    if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                        if !part_text.is_empty() {
+                            let split = acc.think_splitter.push(part_text);
                             if !split.thinking_delta.is_empty() {
                                 emit_thinking_delta(
                                     acc,
@@ -840,61 +842,61 @@ async fn ingest_delta_or_message(
     // 4. Streamed or complete `delta.tool_calls` reassembled by `index`.
     if let Some(tc_arr) = obj.get("tool_calls").and_then(Value::as_array) {
         for (arr_pos, tc_item) in tc_arr.iter().enumerate() {
-            let index = tc_item
-                .get("index")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(arr_pos);
+            let index = match tc_item.get("index").and_then(Value::as_u64) {
+                Some(raw_index) => usize::try_from(raw_index).map_err(|error| {
+                    OpenRouterError::MalformedResponse(format!(
+                        "OpenRouter tool_call index out of range: {error}"
+                    ))
+                })?,
+                None => arr_pos,
+            };
             let raw_id = tc_item
                 .get("id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let fn_obj = tc_item.get("function");
             let fn_name = fn_obj
-                .and_then(|f| f.get("name"))
+                .and_then(|function| function.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let fn_args_delta = fn_obj
-                .and_then(|f| f.get("arguments"))
+                .and_then(|function| function.get("arguments"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            let logical_id = match acc.tool_calls.get_mut(&index) {
-                Some(existing) => {
-                    if existing
-                        .raw_call_id
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
-                    {
-                        if let Some(cid) = raw_id.filter(|s| !s.trim().is_empty()) {
-                            existing.raw_call_id = Some(cid);
-                        }
+            let logical_id = if let Some(existing) = acc.tool_calls.get_mut(&index) {
+                if existing
+                    .raw_call_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    if let Some(cid) = raw_id.filter(|id| !id.trim().is_empty()) {
+                        existing.raw_call_id = Some(cid);
                     }
-                    if !fn_name.is_empty() {
-                        if existing.tool_name.is_empty() {
-                            existing.tool_name = fn_name.to_owned();
-                        } else if existing.tool_name != fn_name {
-                            existing.tool_name.push_str(fn_name);
-                        }
+                }
+                if !fn_name.is_empty() {
+                    if existing.tool_name.is_empty() {
+                        fn_name.clone_into(&mut existing.tool_name);
+                    } else if existing.tool_name != fn_name {
+                        existing.tool_name.push_str(fn_name);
                     }
-                    existing.arguments_buf.push_str(fn_args_delta);
-                    existing.logical_call_id
                 }
-                None => {
-                    let logical_call_id = id_alloc.allocate()?;
-                    acc.tool_calls.insert(
-                        index,
-                        PendingToolCall {
-                            logical_call_id,
-                            raw_call_id: raw_id,
-                            tool_name: fn_name.to_owned(),
-                            arguments_buf: fn_args_delta.to_owned(),
-                        },
-                    );
-                    logical_call_id
-                }
+                existing.arguments_buf.push_str(fn_args_delta);
+                existing.logical_call_id
+            } else {
+                let logical_call_id = id_alloc.allocate()?;
+                acc.tool_calls.insert(
+                    index,
+                    PendingToolCall {
+                        logical_call_id,
+                        raw_call_id: raw_id,
+                        tool_name: fn_name.to_owned(),
+                        arguments_buf: fn_args_delta.to_owned(),
+                    },
+                );
+                logical_call_id
             };
 
             if !fn_args_delta.is_empty() {
@@ -931,13 +933,15 @@ fn accumulate_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
         let same_type = last_obj.get("type") == in_obj.get("type");
         let same_index = last_obj.get("index") == in_obj.get("index");
         let compatible_id = match (in_obj.get("id"), last_obj.get("id")) {
-            (Some(a), Some(b)) if !a.is_null() && !b.is_null() => a == b,
+            (Some(incoming_id), Some(last_id)) if !incoming_id.is_null() && !last_id.is_null() => {
+                incoming_id == last_id
+            }
             _ => true,
         };
         if same_type && same_index && compatible_id {
-            for (k, v) in in_obj {
-                if k == frag_key {
-                    if let Some(frag) = v.as_str() {
+            for (key, value) in in_obj {
+                if key == frag_key {
+                    if let Some(frag) = value.as_str() {
                         let prev = last_obj
                             .get(frag_key)
                             .and_then(Value::as_str)
@@ -946,8 +950,8 @@ fn accumulate_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
                         last_obj
                             .insert(frag_key.to_owned(), Value::String(format!("{prev}{frag}")));
                     }
-                } else if !v.is_null() || !last_obj.contains_key(k) {
-                    last_obj.insert(k.clone(), v.clone());
+                } else if !value.is_null() || !last_obj.contains_key(key) {
+                    last_obj.insert(key.clone(), value.clone());
                 }
             }
             return;
@@ -1035,7 +1039,7 @@ async fn finalize_openrouter_turn(
             .raw_call_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|id| !id.is_empty())
             .ok_or_else(|| OpenRouterError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![pending.logical_call_id],
@@ -1045,12 +1049,12 @@ async fn finalize_openrouter_turn(
                     pending.tool_name, pending.logical_call_id
                 ),
             })?;
-        let provider_call_id = ProviderCallId::new(native_id_str).map_err(|e| {
+        let provider_call_id = ProviderCallId::new(native_id_str).map_err(|error| {
             OpenRouterError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![pending.logical_call_id],
                 native_call_id: Some(native_id_str.to_owned()),
-                detail: format!("invalid native tool_call id: {e}"),
+                detail: format!("invalid native tool_call id: {error}"),
             }
         })?;
 
@@ -1065,9 +1069,9 @@ async fn finalize_openrouter_turn(
         let arguments_json: Value = if raw_args.is_empty() {
             json!({})
         } else {
-            serde_json::from_str(raw_args).map_err(|e| {
+            serde_json::from_str(raw_args).map_err(|error| {
                 OpenRouterError::MalformedResponse(format!(
-                    "invalid JSON arguments for tool `{}` ({}): {e}",
+                    "invalid JSON arguments for tool `{}` ({}): {error}",
                     pending.tool_name, pending.logical_call_id
                 ))
             })?
@@ -1152,7 +1156,7 @@ fn validate_tool_call_batch(
             .raw_call_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|id| !id.is_empty());
 
         let Some(native_id) = trimmed_opt else {
             return Err(OpenRouterError::MalformedNativeCorrelation {
@@ -1207,7 +1211,10 @@ fn validate_tool_call_batch(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private helper; each argument is a distinct accumulator field moved or borrowed separately"
+)]
 fn build_replay_attachments(
     ctx: &ParseContext,
     response_id: Option<&str>,
@@ -1234,10 +1241,10 @@ fn build_replay_attachments(
         .collect();
 
     let has_thinking = !reasoning_text.is_empty() || !reasoning_details.is_empty();
-    let thinking_digest = if !reasoning_text.is_empty() {
-        Some(ContentDigest::sha256_of(reasoning_text.as_bytes()))
-    } else {
+    let thinking_digest = if reasoning_text.is_empty() {
         None
+    } else {
+        Some(ContentDigest::sha256_of(reasoning_text.as_bytes()))
     };
 
     let should_emit = !correlations.is_empty()
@@ -1264,7 +1271,8 @@ fn build_replay_attachments(
         correlations,
     };
 
-    let bytes = serde_json::to_vec(&payload).map_err(|e| OpenRouterError::Json(e.to_string()))?;
+    let bytes =
+        serde_json::to_vec(&payload).map_err(|error| OpenRouterError::Json(error.to_string()))?;
     let digest = ContentDigest::sha256_of(&bytes);
     let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 
@@ -1308,7 +1316,7 @@ fn determine_finish_reason(
     ProviderFinishReason::Stop
 }
 
-/// Extract token usage from OpenRouter's `usage` payload (including `cached_tokens`
+/// Extract token usage from `OpenRouter`'s `usage` payload (including `cached_tokens`
 /// and `completion_tokens_details.reasoning_tokens`).
 pub fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     if !val.is_object() {
@@ -1351,7 +1359,7 @@ pub fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     })
 }
 
-/// Extract OpenRouter's authoritative inline cost (`usage.cost`, plus BYOK
+/// Extract `OpenRouter`'s authoritative inline cost (`usage.cost`, plus BYOK
 /// `cost_details.upstream_inference_cost` when `is_byok == true`, faithful to upstream
 /// `applyProviderReportedCost`).
 pub fn parse_openrouter_inline_cost(val: &Value) -> Option<f64> {
@@ -1361,13 +1369,13 @@ pub fn parse_openrouter_inline_cost(val: &Value) -> Option<f64> {
     let raw_cost = val
         .get("cost")
         .and_then(Value::as_f64)
-        .filter(|c| c.is_finite() && *c >= 0.0);
+        .filter(|cost| cost.is_finite() && *cost >= 0.0);
 
     if val.get("is_byok").and_then(Value::as_bool) == Some(true) {
         let upstream = val
             .pointer("/cost_details/upstream_inference_cost")
             .and_then(Value::as_f64)
-            .filter(|c| c.is_finite() && *c >= 0.0);
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
         if let Some(up) = upstream {
             return Some(raw_cost.unwrap_or(0.0) + up);
         }
@@ -1383,19 +1391,20 @@ pub(crate) fn extract_error_fields(
     let Some(val) = err_val else {
         return (None, default_msg.to_owned());
     };
-    if let Some(s) = val.as_str() {
-        return (None, s.to_owned());
+    if let Some(text) = val.as_str() {
+        return (None, text.to_owned());
     }
-    let code = val.get("code").and_then(|c| {
-        c.as_str()
+    let code = val.get("code").and_then(|raw_code| {
+        raw_code
+            .as_str()
             .map(ToOwned::to_owned)
-            .or_else(|| c.as_i64().map(|n| n.to_string()))
-            .or_else(|| c.as_u64().map(|n| n.to_string()))
+            .or_else(|| raw_code.as_i64().map(|n| n.to_string()))
+            .or_else(|| raw_code.as_u64().map(|n| n.to_string()))
     });
     let message = val
         .get("message")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
         .unwrap_or(default_msg)
         .to_owned();
     (code, message)

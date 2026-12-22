@@ -1,4 +1,4 @@
-//! OpenRouter Chat Completions request encoder with provider routing preferences,
+//! `OpenRouter` Chat Completions request encoder with provider routing preferences,
 //! fallback models, prompt transforms, reasoning config, attribution headers, and
 //! Anthropic `cache_control: { type: "ephemeral" }` breakpoints
 //! (RFC-0001 §4.4 Slot 1, R9–R11, B4).
@@ -47,7 +47,7 @@ impl ContributionResolver for InMemoryContributionResolver {
     }
 }
 
-/// Options controlling OpenRouter request encoding.
+/// Options controlling `OpenRouter` request encoding.
 pub struct EncodeOptions<'a> {
     pub now_unix_ms: u64,
     pub expected_connection_epoch: Option<ConnectionEpoch>,
@@ -80,7 +80,7 @@ impl<'a> EncodeOptions<'a> {
 /// Output of [`encode_openrouter_request`] / [`encode_openrouter_request_with_options`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedOpenRouterRequest {
-    /// Serialized OpenRouter `/api/v1/chat/completions` JSON request body.
+    /// Serialized `OpenRouter` `/api/v1/chat/completions` JSON request body.
     pub body: Value,
     /// Non-credential request headers (`content-type`, `accept`, optional `HTTP-Referer`, `X-Title`).
     /// Never includes `Authorization` (credential injection belongs exclusively to the host broker).
@@ -97,7 +97,7 @@ pub struct EncodedOpenRouterRequest {
     pub anthropic_cache_control_applied: bool,
 }
 
-/// Resolve the effective OpenRouter model slug (`plan.model` falls back to `config.model`).
+/// Resolve the effective `OpenRouter` model slug (`plan.model` falls back to `config.model`).
 pub fn effective_model<'a>(config: &'a OpenRouterConfig, plan: &'a ProviderRequestPlan) -> &'a str {
     let plan_model = plan.model.trim();
     if plan_model.is_empty() {
@@ -107,7 +107,7 @@ pub fn effective_model<'a>(config: &'a OpenRouterConfig, plan: &'a ProviderReque
     }
 }
 
-/// Returns `true` when `model` routes to an Anthropic Claude model through OpenRouter
+/// Returns `true` when `model` routes to an Anthropic Claude model through `OpenRouter`
 /// (e.g. `anthropic/claude-3.5-sonnet`, `anthropic/claude-opus-4:beta`, `claude-3-7-sonnet`).
 pub fn is_anthropic_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
@@ -126,7 +126,7 @@ pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
     })
 }
 
-/// Build the non-credential HTTP headers for an OpenRouter request (`HTTP-Referer`, `X-Title`, etc.).
+/// Build the non-credential HTTP headers for an `OpenRouter` request (`HTTP-Referer`, `X-Title`, etc.).
 ///
 /// Strictly omits `Authorization` so credentials are injected solely by [`oms_sdk::HttpCredentialBroker`].
 pub fn build_openrouter_headers(
@@ -147,7 +147,7 @@ pub fn build_openrouter_headers(
         .http_referer
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|referer| !referer.is_empty())
     {
         headers.insert("HTTP-Referer".to_owned(), referer.to_owned());
     }
@@ -155,7 +155,7 @@ pub fn build_openrouter_headers(
         .app_title
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|title| !title.is_empty())
     {
         headers.insert("X-Title".to_owned(), title.to_owned());
     }
@@ -177,8 +177,11 @@ pub fn compute_projection_digest(
     let compat_key = config.compatibility_key();
     let model = effective_model(config, plan);
 
-    let msg_by_id: HashMap<u64, &CanonicalMessage> =
-        plan.messages.iter().map(|m| (m.entry_id, m)).collect();
+    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
+        .messages
+        .iter()
+        .map(|msg| (msg.entry_id, msg))
+        .collect();
 
     let covered_msgs: Vec<Value> = covered_entries
         .iter()
@@ -202,11 +205,11 @@ pub fn compute_projection_digest(
     let tools_fingerprint: Vec<Value> = plan
         .tools
         .iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
-                "tool_id": t.tool_id,
-                "description": t.description,
-                "input_schema_json": t.input_schema_json,
+                "tool_id": tool.tool_id,
+                "description": tool.description,
+                "input_schema_json": tool.input_schema_json,
             })
         })
         .collect();
@@ -214,9 +217,9 @@ pub fn compute_projection_digest(
     let mut prefix_receipts: Vec<&InjectionReceipt> = plan
         .rendered_contributions
         .iter()
-        .filter(|r| {
+        .filter(|receipt| {
             matches!(
-                r.placement,
+                receipt.placement,
                 PromptRegion::SystemInstructions
                     | PromptRegion::ToolDefs
                     | PromptRegion::SessionStartMemory
@@ -224,16 +227,16 @@ pub fn compute_projection_digest(
             )
         })
         .collect();
-    prefix_receipts.sort_by(|a, b| {
+    prefix_receipts.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
@@ -272,7 +275,7 @@ fn receipt_immutable_fingerprint(receipt: &InjectionReceipt) -> Value {
     })
 }
 
-/// Encode a frozen [`ProviderRequestPlan`] into an OpenRouter `/api/v1/chat/completions` request.
+/// Encode a frozen [`ProviderRequestPlan`] into an `OpenRouter` `/api/v1/chat/completions` request.
 pub fn encode_openrouter_request(
     config: &OpenRouterConfig,
     plan: &ProviderRequestPlan,
@@ -281,7 +284,7 @@ pub fn encode_openrouter_request(
     encode_openrouter_request_with_options(config, plan, &EncodeOptions::new(now_unix_ms))
 }
 
-/// Encode a frozen [`ProviderRequestPlan`] into an OpenRouter `/api/v1/chat/completions` request
+/// Encode a frozen [`ProviderRequestPlan`] into an `OpenRouter` `/api/v1/chat/completions` request
 /// with explicit encoding options.
 pub fn encode_openrouter_request_with_options(
     config: &OpenRouterConfig,
@@ -292,7 +295,7 @@ pub fn encode_openrouter_request_with_options(
 
     let compat_key = config.compatibility_key();
     let model = effective_model(config, plan).to_owned();
-    let covered_entries: Vec<u64> = plan.messages.iter().map(|m| m.entry_id).collect();
+    let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
     // Build global lookup of host-owned LogicalCallId -> ProviderCallId across canonical history.
@@ -359,9 +362,9 @@ pub fn encode_openrouter_request_with_options(
     let fallbacks: Vec<Value> = config
         .fallback_models
         .iter()
-        .map(|m| m.trim())
-        .filter(|m| !m.is_empty())
-        .map(|m| Value::String(m.to_owned()))
+        .map(|fallback| fallback.trim())
+        .filter(|fallback| !fallback.is_empty())
+        .map(|fallback| Value::String(fallback.to_owned()))
         .collect();
     if !fallbacks.is_empty() {
         body.insert("models".to_owned(), Value::Array(fallbacks));
@@ -386,8 +389,8 @@ pub fn encode_openrouter_request_with_options(
 
     if let Some(ref prefs) = config.provider_preferences {
         if !prefs.is_empty() {
-            let prefs_val =
-                serde_json::to_value(prefs).map_err(|e| OpenRouterError::Json(e.to_string()))?;
+            let prefs_val = serde_json::to_value(prefs)
+                .map_err(|error| OpenRouterError::Json(error.to_string()))?;
             body.insert("provider".to_owned(), prefs_val);
         }
     }
@@ -395,9 +398,9 @@ pub fn encode_openrouter_request_with_options(
     let transforms: Vec<Value> = config
         .transforms
         .iter()
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .map(|t| Value::String(t.to_owned()))
+        .map(|transform| transform.trim())
+        .filter(|transform| !transform.is_empty())
+        .map(|transform| Value::String(transform.to_owned()))
         .collect();
     if !transforms.is_empty() {
         body.insert("transforms".to_owned(), Value::Array(transforms));
@@ -428,7 +431,7 @@ fn encode_openrouter_reasoning_field(config: &OpenRouterConfig, body: &mut Map<S
         .reasoning_effort
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|value| !value.is_empty());
 
     if effort.is_none() && config.reasoning_exclude.is_none() {
         return;
@@ -452,7 +455,7 @@ fn encode_openrouter_reasoning_field(config: &OpenRouterConfig, body: &mut Map<S
     }
 }
 
-/// Inject OpenRouter Anthropic prompt-caching breakpoints (`cache_control: { "type": "ephemeral" }`)
+/// Inject `OpenRouter` Anthropic prompt-caching breakpoints (`cache_control: { "type": "ephemeral" }`)
 /// onto the system prefix message (if present) and onto the last non-empty text message
 /// (faithful to upstream `maybeAddAnthropicCacheControl` in `openai-completions.ts`).
 fn apply_anthropic_cache_control(messages: &mut [Value]) -> bool {
@@ -501,11 +504,11 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
     };
 
     match content {
-        Value::String(s) => {
-            if s.trim().is_empty() {
+        Value::String(current) => {
+            if current.trim().is_empty() {
                 return false;
             }
-            let text = s.clone();
+            let text = current.clone();
             *content = json!([{
                 "type": "text",
                 "text": text,
@@ -519,11 +522,11 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
                     let is_text = part_obj
                         .get("type")
                         .and_then(Value::as_str)
-                        .is_none_or(|t| t == "text");
+                        .is_none_or(|kind| kind == "text");
                     let has_non_empty_text = part_obj
                         .get("text")
                         .and_then(Value::as_str)
-                        .is_some_and(|t| !t.trim().is_empty());
+                        .is_some_and(|text| !text.trim().is_empty());
                     if is_text && has_non_empty_text {
                         part_obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
                         return true;
@@ -546,16 +549,16 @@ fn collect_contributions(
     };
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|a, b| {
+    ordered.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
 
@@ -594,8 +597,11 @@ fn build_combined_instructions(
     system_contributions: &[String],
 ) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
-    if let Some(s) = override_str.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(s);
+    if let Some(instructions) = override_str
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(instructions);
     }
     for contrib in system_contributions {
         let trimmed = contrib.trim();
@@ -631,14 +637,13 @@ fn encode_message_slice(
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     let mut idx = 0;
 
-    while idx < messages.len() {
-        let msg = &messages[idx];
+    while let Some(msg) = messages.get(idx) {
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
-                let role_str = match msg.role {
-                    MessageRole::System | MessageRole::Developer => "system",
-                    MessageRole::User => "user",
-                    _ => unreachable!(),
+                let role_str = if msg.role == MessageRole::User {
+                    "user"
+                } else {
+                    "system"
                 };
 
                 let mut text_segments: Vec<String> = Vec::new();
@@ -649,7 +654,6 @@ fn encode_message_slice(
                         ContentBlock::Text { text } if !text.is_empty() => {
                             text_segments.push(text.clone());
                         }
-                        ContentBlock::Text { .. } | ContentBlock::Reasoning { .. } => {}
                         ContentBlock::ImageRef {
                             blob_ref,
                             media_type,
@@ -671,7 +675,9 @@ fn encode_message_slice(
                         ContentBlock::ToolResult(result) => {
                             inline_tool_results.push(result);
                         }
-                        ContentBlock::ToolCall(_) => {}
+                        ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ToolCall(_) => {}
                     }
                 }
 
@@ -711,7 +717,6 @@ fn encode_message_slice(
                                 text_segments.push(cleaned);
                             }
                         }
-                        ContentBlock::Text { .. } => {}
                         ContentBlock::Reasoning { text, signature } => {
                             // Never downgrade encrypted/signed reasoning payloads to plain text.
                             if !strip_thinking_history && signature.is_none() && !text.is_empty() {
@@ -735,7 +740,9 @@ fn encode_message_slice(
                             text_segments
                                 .push(format!("[artifact: {display_label} ({media_type})]"));
                         }
-                        ContentBlock::ImageRef { .. } | ContentBlock::ToolResult(_) => {}
+                        ContentBlock::Text { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {}
                     }
                 }
 
@@ -745,7 +752,7 @@ fn encode_message_slice(
                         .provider_call_id
                         .as_ref()
                         .map(|id| id.as_str().trim())
-                        .filter(|s| !s.is_empty())
+                        .filter(|id| !id.is_empty())
                         .ok_or_else(|| OpenRouterError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                             logical_call_ids: vec![spec.logical_call_id],
@@ -757,7 +764,7 @@ fn encode_message_slice(
                         })?;
 
                     let arguments_str = serde_json::to_string(&spec.arguments_json)
-                        .map_err(|e| OpenRouterError::Json(e.to_string()))?;
+                        .map_err(|error| OpenRouterError::Json(error.to_string()))?;
 
                     encoded_tool_calls.push(json!({
                         "id": native_call_id,
@@ -798,8 +805,11 @@ fn encode_message_slice(
 
             MessageRole::Tool => {
                 let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
-                while idx < messages.len() && messages[idx].role == MessageRole::Tool {
-                    for block in &messages[idx].content {
+                while let Some(tool_msg) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_msg.content {
                         if let ContentBlock::ToolResult(result) = block {
                             grouped_results.push(result);
                         }
@@ -833,7 +843,7 @@ fn emit_ordered_tool_results(
             .as_ref()
             .or_else(|| call_id_by_logical.get(&result.logical_call_id))
             .map(|id| id.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|id| !id.is_empty())
             .ok_or_else(|| OpenRouterError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![result.logical_call_id],
@@ -875,7 +885,7 @@ fn emit_ordered_tool_results(
     Ok(())
 }
 
-/// Encode a canonical [`ToolOutcome`] into an OpenRouter tool result string while preserving
+/// Encode a canonical [`ToolOutcome`] into an `OpenRouter` tool result string while preserving
 /// RFC-0001 §3.2 non-empty content invariants for failures, denials, cancellations, and unknowns.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> String {
     match outcome {

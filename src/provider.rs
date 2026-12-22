@@ -36,7 +36,7 @@ use crate::{
     },
 };
 
-/// OpenRouter Unified Gateway provider implementing [`oms_sdk::Provider`] (OMS v2 Slot 1).
+/// `OpenRouter` Unified Gateway provider implementing [`oms_sdk::Provider`] (OMS v2 Slot 1).
 ///
 /// # Security Boundaries (RFC-0001 R19, B5)
 /// - Holds ONLY an [`Arc<dyn HttpCredentialBroker>`] and an opaque [`oms_contracts::SecretHandleId`].
@@ -120,7 +120,7 @@ impl OpenRouterProvider {
         ConnectionEpoch::new(self.connection_epoch.load(Ordering::Acquire))
     }
 
-    /// Build the brokered [`HttpBrokerRequest`] for an encoded OpenRouter request.
+    /// Build the brokered [`HttpBrokerRequest`] for an encoded `OpenRouter` request.
     ///
     /// Strictly delegates credential injection to [`HttpCredentialBroker`] via
     /// [`OpenRouterConfig::secret_handle`] and NEVER embeds raw secrets in `headers` or `body`.
@@ -128,8 +128,8 @@ impl OpenRouterProvider {
         &self,
         encoded: &EncodedOpenRouterRequest,
     ) -> Result<HttpBrokerRequest, OpenRouterError> {
-        let body_bytes =
-            serde_json::to_vec(&encoded.body).map_err(|e| OpenRouterError::Json(e.to_string()))?;
+        let body_bytes = serde_json::to_vec(&encoded.body)
+            .map_err(|error| OpenRouterError::Json(error.to_string()))?;
         let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
@@ -148,7 +148,7 @@ impl OpenRouterProvider {
         })
     }
 
-    /// Query OpenRouter `/api/v1/generation?id={gen_id}` through the scoped HTTP credential broker.
+    /// Query `OpenRouter` `/api/v1/generation?id={gen_id}` through the scoped HTTP credential broker.
     ///
     /// Rejects query/path injection attempts in `gen_id` before any network call is constructed.
     pub async fn fetch_generation_stats(
@@ -176,7 +176,7 @@ impl OpenRouterProvider {
                 let host_calls: Vec<_> = msg
                     .content
                     .iter()
-                    .filter_map(|b| match b {
+                    .filter_map(|block| match block {
                         ContentBlock::ToolCall(spec)
                             if spec.execution_owner == ExecutionOwner::Host =>
                         {
@@ -233,17 +233,20 @@ impl OpenRouterProvider {
                 break;
             }
         }
-        if let Some(end_idx) = leading_sys_end {
+        if let (Some(first_msg), Some(end_msg)) = (
+            messages.first(),
+            leading_sys_end.and_then(|end_idx| messages.get(end_idx)),
+        ) {
             protected_spans.push(SpanRange {
-                start_entry: messages[0].entry_id,
-                end_entry: messages[end_idx].entry_id,
+                start_entry: first_msg.entry_id,
+                end_entry: end_msg.entry_id,
             });
         }
 
         let entry_to_index: HashMap<u64, usize> = messages
             .iter()
             .enumerate()
-            .map(|(i, m)| (m.entry_id, i))
+            .map(|(index, msg)| (msg.entry_id, index))
             .collect();
 
         if let Some(last_msg) = messages.last() {
@@ -346,7 +349,7 @@ impl OpenRouterProvider {
         }
     }
 
-    /// Execute a streaming OpenRouter turn returning both canonical [`ProviderTurnResult`]
+    /// Execute a streaming `OpenRouter` turn returning both canonical [`ProviderTurnResult`]
     /// and OpenRouter-specific telemetry (`inline_cost_usd`, `upstream_provider`, keepalives).
     pub async fn stream_turn_detailed(
         &self,
@@ -409,7 +412,7 @@ impl OpenRouterProvider {
         }
     }
 
-    /// Execute a streaming OpenRouter turn returning the strongly typed [`OpenRouterError`].
+    /// Execute a streaming `OpenRouter` turn returning the strongly typed [`OpenRouterError`].
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
@@ -465,14 +468,14 @@ fn estimate_plan_token_cost(config: &OpenRouterConfig, plan: &ProviderRequestPla
                 }
                 ContentBlock::ToolCall(spec) => {
                     total_bytes = total_bytes.saturating_add(spec.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&spec.arguments_json) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(serialized) = serde_json::to_string(&spec.arguments_json) {
+                        total_bytes = total_bytes.saturating_add(serialized.len() as u64);
                     }
                 }
                 ContentBlock::ToolResult(res) => {
                     total_bytes = total_bytes.saturating_add(res.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&res.outcome) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(serialized) = serde_json::to_string(&res.outcome) {
+                        total_bytes = total_bytes.saturating_add(serialized.len() as u64);
                     }
                 }
                 ContentBlock::ImageRef { media_type, .. } => {
@@ -482,8 +485,8 @@ fn estimate_plan_token_cost(config: &OpenRouterConfig, plan: &ProviderRequestPla
                     media_type, label, ..
                 } => {
                     total_bytes = total_bytes.saturating_add(media_type.len() as u64);
-                    if let Some(l) = label {
-                        total_bytes = total_bytes.saturating_add(l.len() as u64);
+                    if let Some(label_text) = label {
+                        total_bytes = total_bytes.saturating_add(label_text.len() as u64);
                     }
                 }
                 ContentBlock::Redacted { reason, .. } => {
@@ -497,8 +500,8 @@ fn estimate_plan_token_cost(config: &OpenRouterConfig, plan: &ProviderRequestPla
         total_bytes = total_bytes
             .saturating_add(tool.tool_id.len() as u64)
             .saturating_add(tool.description.len() as u64);
-        if let Ok(s) = serde_json::to_string(&tool.input_schema_json) {
-            total_bytes = total_bytes.saturating_add(s.len() as u64);
+        if let Ok(serialized) = serde_json::to_string(&tool.input_schema_json) {
+            total_bytes = total_bytes.saturating_add(serialized.len() as u64);
         }
     }
 
@@ -518,15 +521,19 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
     (None, truncate_utf8(text.trim(), 512))
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
     let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = s[..end].to_owned();
+    #[expect(
+        clippy::string_slice,
+        reason = "`end` is below the length and walked back to a char boundary"
+    )]
+    let mut out = text[..end].to_owned();
     out.push_str("...");
     out
 }
