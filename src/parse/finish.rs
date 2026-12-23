@@ -18,7 +18,9 @@ use tokio::sync::mpsc;
 
 use super::{
     OpenRouterCallCorrelation, OpenRouterReplayPayload, OpenRouterTurnOutcome, ParseContext,
-    stream::{OpenRouterStreamAccumulator, PendingToolCall, emit_thinking_delta, send_event},
+    stream::{
+        OpenRouterStreamAccumulator, PendingToolCall, ReplyEnd, emit_thinking_delta, send_event,
+    },
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -241,25 +243,30 @@ pub(super) async fn finalize_openrouter_turn(
     })
 }
 
-/// Refuse a reply that the token limit ended inside the arguments of its last call, so that the
-/// call never runs with a part of them.
+/// Refuse a reply that ended inside the arguments of a call, so that the call never runs with a
+/// part of them.
 ///
 /// Arguments are a JSON object, so a part of them is empty or not valid JSON.
 fn reject_cut_off_call(acc: &OpenRouterStreamAccumulator) -> Result<(), OpenRouterError> {
-    let Some(last_call) = acc.tool_calls.values().next_back() else {
-        return Ok(());
+    // The token limit can only cut off the last call. Without a finish reason, any call can lack
+    // its arguments.
+    let unconfirmed_calls = if acc.reply_end == ReplyEnd::OnlyDoneMarker {
+        acc.tool_calls.len()
+    } else {
+        usize::from(matches!(
+            acc.finish_reason_raw.as_deref(),
+            Some("length" | "max_tokens")
+        ))
     };
-    let is_cut_off = matches!(
-        acc.finish_reason_raw.as_deref(),
-        Some("length" | "max_tokens")
-    );
-    if !is_cut_off || serde_json::from_str::<IgnoredAny>(&last_call.arguments_buf).is_ok() {
-        return Ok(());
+    for call in acc.tool_calls.values().rev().take(unconfirmed_calls) {
+        if serde_json::from_str::<IgnoredAny>(&call.arguments_buf).is_err() {
+            return Err(OpenRouterError::MalformedResponse(format!(
+                "the reply ended inside the arguments of tool call `{}`, so no call was run",
+                scrub_error_label(&call.tool_name)
+            )));
+        }
     }
-    Err(OpenRouterError::MalformedResponse(format!(
-        "the token limit ended the reply inside the arguments of tool call `{}`, so no call was run",
-        scrub_error_label(&last_call.tool_name)
-    )))
+    Ok(())
 }
 
 /// RFC-0001 B4: each host-owned call of the batch needs a valid native `id` of its own.

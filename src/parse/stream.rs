@@ -27,6 +27,15 @@ pub(super) struct PendingToolCall {
     pub(super) arguments_buf: String,
 }
 
+/// How a stream ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplyEnd {
+    #[default]
+    Normal,
+    /// `[DONE]` came without a finish reason, so nothing says that the calls are complete.
+    OnlyDoneMarker,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct OpenRouterStreamAccumulator {
     acknowledged: bool,
@@ -46,6 +55,7 @@ pub(super) struct OpenRouterStreamAccumulator {
     pub(super) refusal_buf: String,
     pub(super) had_refusal: bool,
     seen_any_frame: bool,
+    pub(super) reply_end: ReplyEnd,
     pub(super) keepalive_comments_seen: usize,
 }
 
@@ -240,6 +250,10 @@ async fn process_sse_frame(
     }
     if trimmed == "[DONE]" {
         acc.seen_any_frame = true;
+        // Some servers leave out the finish reason, and then only complete arguments count.
+        if acc.finish_reason_raw.is_none() {
+            acc.reply_end = ReplyEnd::OnlyDoneMarker;
+        }
         return Ok(true);
     }
 
