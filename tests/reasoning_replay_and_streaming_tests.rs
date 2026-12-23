@@ -854,15 +854,22 @@ async fn the_second_request_has_no_reasoning_at_all() {
     assert_eq!(details_per_request(&broker), [1, 0]);
 }
 
-/// Run one turn whose reply is `frames` and then the end of the connection.
-async fn run_frames(frames: &[Value]) -> (Result<Vec<Value>, String>, Vec<ProviderEvent>) {
-    let broker = Arc::new(ScriptedBroker::default());
+fn sse_frames(frames: &[Value]) -> String {
     let frames: Vec<String> = frames
         .iter()
         .map(|frame| format!("data: {frame}\n\n"))
         .collect();
-    let chunks: Vec<&[u8]> = frames.iter().map(String::as_bytes).collect();
-    broker.respond(200, &chunks);
+    frames.concat()
+}
+
+/// Run one turn whose reply is `frames` and then the end of the connection.
+async fn run_frames(frames: &[Value]) -> (Result<Vec<Value>, String>, Vec<ProviderEvent>) {
+    run_body(&sse_frames(frames)).await
+}
+
+async fn run_body(body: &str) -> (Result<Vec<Value>, String>, Vec<ProviderEvent>) {
+    let broker = Arc::new(ScriptedBroker::default());
+    broker.respond(200, &[body.as_bytes()]);
     let (sender, mut events) = mpsc::channel(64);
     let request = plan(1, vec![message(1, MessageRole::User, vec![text("hi")])]);
     let arguments = provider(&broker)
@@ -921,4 +928,30 @@ async fn a_call_that_the_token_limit_cut_off_does_not_run() {
     // The limit came after the last call was complete.
     let (result, _) = run_frames(&[call_frame("{\"n\":1}", Some("length"))]).await;
     assert_eq!(result, Ok(vec![json!({"n": 1})]));
+}
+
+#[tokio::test]
+async fn a_reply_without_a_finish_reason_runs_only_complete_calls() {
+    let run = async |frames: &[Value]| {
+        let body = sse_frames(frames) + "data: [DONE]\n\n";
+        run_body(&body).await
+    };
+    let mut second = call_frame("{}", None);
+    second["choices"][0]["delta"]["tool_calls"][0]["index"] = json!(1);
+    second["choices"][0]["delta"]["tool_calls"][0]["id"] = json!("call_2");
+    for frames in [
+        vec![call_frame("", None)],
+        vec![call_frame("", None), second],
+    ] {
+        let (result, events) = run(&frames).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("inside the arguments"), "{error}");
+        assert!(!has_finished(&events));
+    }
+
+    // Complete arguments need no finish reason, and empty ones count when there is one.
+    for frame in [call_frame("{}", None), call_frame("", Some("tool_calls"))] {
+        let (result, _) = run(&[frame]).await;
+        assert_eq!(result, Ok(vec![json!({})]));
+    }
 }
