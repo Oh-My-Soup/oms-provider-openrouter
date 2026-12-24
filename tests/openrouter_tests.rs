@@ -26,7 +26,7 @@ use oms_provider_openrouter::{
     ModelProvider, OpenRouterConfig, OpenRouterError, OpenRouterProvider,
     OpenRouterProviderPreferences, OpenRouterTurnOutcome, PROVIDER_ID, PROVIDER_MODULE_ID,
     ParseContext, ProviderSort, encode_openrouter_request, is_anthropic_model, is_sse_response,
-    parse_openrouter_body, parse_openrouter_sse_chunks,
+    parse_openrouter_body, parse_openrouter_sse_chunks, parse_openrouter_stream,
 };
 use oms_sdk::{HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
@@ -1623,4 +1623,249 @@ fn sse_detection_accepts_invalid_utf8() {
     assert!(is_sse_response(&no_headers, b"data: {}\n\n\xff"));
     assert!(is_sse_response(&no_headers, b"\r\n: ping\n\n\xff"));
     assert!(!is_sse_response(&no_headers, b" {\"id\":\"\xff\"}"));
+}
+
+#[tokio::test]
+async fn aborted_or_cancelled_turns_suppress_tool_calls_and_preserve_finish_reason() {
+    let sse_for = |arguments: &str, finish_reason: &str, with_done: bool| {
+        let mut body = sse_body(&[
+            json!({
+                "id": "gen-abort",
+                "provider": "Anthropic",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "run_shell", "arguments": arguments}
+                        }]
+                    }
+                }]
+            }),
+            json!({
+                "id": "gen-abort",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": finish_reason,
+                    "native_finish_reason": "upstream_err"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01}
+            }),
+        ]);
+        if !with_done {
+            body = body.trim_end_matches("data: [DONE]\n\n").to_owned();
+        }
+        body
+    };
+
+    let run_stream = |body: String| async move {
+        let (tx, rx) = mpsc::channel(64);
+        let result = parse_openrouter_stream(
+            body.as_bytes(),
+            &parse_ctx(),
+            &LogicalCallIdAllocator::default(),
+            &tx,
+        )
+        .await;
+        drop(tx);
+        (result, drain_events(rx).await)
+    };
+
+    // Control: the same zero-argument tool call with `finish_reason: "tool_calls"` is proposed.
+    let (control, control_events) = run_stream(sse_for("", "tool_calls", true)).await;
+    let control = control.expect("normal tool_calls turn succeeds");
+    assert_eq!(control.turn.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.turn.tool_calls.len(), 1);
+    assert!(
+        control_events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+    );
+
+    for (raw_reason, expected_reason) in [
+        ("error", ProviderFinishReason::Error),
+        ("cancelled", ProviderFinishReason::Cancelled),
+        (" error ", ProviderFinishReason::Error),
+        ("upstream_abort", ProviderFinishReason::Error),
+    ] {
+        for arguments in ["", "{\"cmd\":", "{\"cmd\":\"ls\"}"] {
+            for with_done in [true, false] {
+                let (result, events) = run_stream(sse_for(arguments, raw_reason, with_done)).await;
+                let outcome = result.expect("aborted turn completes without tool execution");
+                assert_eq!(
+                    outcome.turn.finish_reason, expected_reason,
+                    "raw={raw_reason} args={arguments} done={with_done}"
+                );
+                assert!(
+                    outcome.turn.tool_calls.is_empty(),
+                    "raw={raw_reason} args={arguments} done={with_done}"
+                );
+                assert!(
+                    !outcome
+                        .turn
+                        .assistant_content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall(_))),
+                    "raw={raw_reason} args={arguments} done={with_done}"
+                );
+                assert_eq!(
+                    outcome.turn.replay_attachments,
+                    [] as [oms_contracts::ReplayAttachment; 0]
+                );
+                assert!(outcome.replay_payload.is_none());
+                assert!(outcome.turn.continuation.is_none());
+                assert_eq!(outcome.turn.usage.input_tokens, 10);
+                assert_eq!(outcome.turn.usage.output_tokens, 5);
+                assert_eq!(outcome.inline_cost_usd, Some(0.01));
+                assert_eq!(outcome.upstream_provider.as_deref(), Some("Anthropic"));
+                assert_eq!(
+                    outcome.native_finish_reason.as_deref(),
+                    Some("upstream_err")
+                );
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    ProviderEvent::ToolCallProposed(_)
+                        | ProviderEvent::ReplayAttachmentProduced(_)
+                        | ProviderEvent::ContinuationUpdated(_)
+                )));
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
+                );
+                assert!(events.iter().any(
+                    |event| matches!(event, ProviderEvent::Completed(done) if done == &outcome.turn)
+                ));
+            }
+        }
+
+        // Non-streaming JSON body with the same aborted finish reason also suppresses tool calls.
+        for arguments in ["", "{}"] {
+            let body = json!({
+                "id": "gen-json-abort",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "run_shell", "arguments": arguments}
+                        }]
+                    },
+                    "finish_reason": raw_reason
+                }]
+            })
+            .to_string();
+            let (tx, rx) = mpsc::channel(64);
+            let outcome = parse_openrouter_body(
+                body.as_bytes(),
+                &parse_ctx(),
+                &LogicalCallIdAllocator::default(),
+                &tx,
+                None,
+            )
+            .await
+            .expect("aborted JSON body completes without tool execution");
+            drop(tx);
+            let events = drain_events(rx).await;
+            assert_eq!(outcome.turn.finish_reason, expected_reason);
+            assert_eq!(
+                outcome.turn.tool_calls,
+                [] as [oms_contracts::ToolCallSpec; 0]
+            );
+            assert_eq!(
+                outcome.turn.replay_attachments,
+                [] as [oms_contracts::ReplayAttachment; 0]
+            );
+            assert!(outcome.replay_payload.is_none());
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::ToolCallProposed(_) | ProviderEvent::ReplayAttachmentProduced(_)
+            )));
+        }
+    }
+
+    // Partial reasoning and text before cancellation survive while the aborted tool call
+    // (even one missing its native call id) and replay payload are dropped.
+    let (partial_result, partial_events) = parse_frames(&[
+        json!({
+            "id": "gen-partial",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "reasoning_details": [{"type": "reasoning.text", "index": 0, "text": "thinking"}],
+                    "content": "Partial answer"
+                }
+            }]
+        }),
+        json!({
+            "id": "gen-partial",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": {"name": "run_shell", "arguments": "{\"cmd\":"}
+                    }]
+                },
+                "finish_reason": "cancelled"
+            }]
+        }),
+    ])
+    .await;
+    let partial = partial_result.expect("cancelled partial turn completes");
+    assert_eq!(partial.turn.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(
+        partial.turn.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "thinking".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Partial answer".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        partial.turn.tool_calls,
+        [] as [oms_contracts::ToolCallSpec; 0]
+    );
+    assert_eq!(
+        partial.turn.replay_attachments,
+        [] as [oms_contracts::ReplayAttachment; 0]
+    );
+    assert!(partial.replay_payload.is_none());
+    assert!(!partial_events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::ReplayAttachmentProduced(_)
+    )));
+
+    // An unknown finish reason on a text-only turn maps to Error rather than Stop.
+    let (unknown_result, _events) = parse_frames(&[json!({
+        "id": "gen-unknown",
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "Partial"},
+            "finish_reason": "unexpected_reason"
+        }]
+    })])
+    .await;
+    let unknown = unknown_result.expect("unknown finish reason completes as Error");
+    assert_eq!(unknown.turn.finish_reason, ProviderFinishReason::Error);
+    assert_eq!(
+        unknown.turn.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Partial".to_owned(),
+        }]
+    );
+    assert_eq!(
+        unknown.turn.replay_attachments,
+        [] as [oms_contracts::ReplayAttachment; 0]
+    );
+    assert!(unknown.replay_payload.is_none());
 }

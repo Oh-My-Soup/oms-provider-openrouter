@@ -114,6 +114,43 @@ pub(super) async fn finalize_openrouter_turn(
         });
     }
 
+    // An errored, cancelled, or unrecognized termination never proposes or executes tool calls.
+    if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason_raw.as_deref()) {
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
+        if !acc.reasoning_buf.is_empty() {
+            assistant_content.push(ContentBlock::Reasoning {
+                text: acc.reasoning_buf,
+                signature: None,
+            });
+        }
+        if !acc.text_buf.is_empty() {
+            assistant_content.push(ContentBlock::Text { text: acc.text_buf });
+        }
+
+        if has_usage {
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let turn = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content,
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
+        return Ok(OpenRouterTurnOutcome {
+            turn,
+            inline_cost_usd: acc.inline_cost_usd,
+            upstream_provider: acc.upstream_provider,
+            native_finish_reason: acc.native_finish_reason,
+            keepalive_comments_seen: acc.keepalive_comments_seen,
+            replay_payload: None,
+        });
+    }
+
     // RFC-0001 B4: Validate the entire tool-call batch BEFORE emitting ANY
     // `ToolCallProposed` or `Completed` events.
     validate_tool_call_batch(&acc.tool_calls)?;
@@ -416,22 +453,31 @@ fn build_replay_attachments(
     Ok((vec![attachment], Some(payload)))
 }
 
+/// Non-normal termination reasons that must never propose or execute tool calls.
+fn aborted_finish_reason(raw_finish_reason: Option<&str>) -> Option<ProviderFinishReason> {
+    match raw_finish_reason? {
+        "stop" | "tool_calls" | "function_call" | "length" | "max_tokens" | "content_filter"
+        | "refusal" => None,
+        "cancelled" => Some(ProviderFinishReason::Cancelled),
+        _ => Some(ProviderFinishReason::Error),
+    }
+}
+
 /// Map the finish reason of a turn that was neither refused nor content filtered.
 fn determine_finish_reason(
     has_tool_calls: bool,
     raw_finish_reason: Option<&str>,
 ) -> ProviderFinishReason {
+    if let Some(aborted) = aborted_finish_reason(raw_finish_reason) {
+        return aborted;
+    }
     if has_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
-    if let Some(fr) = raw_finish_reason {
-        match fr {
-            "tool_calls" | "function_call" => return ProviderFinishReason::ToolCalls,
-            "length" | "max_tokens" => return ProviderFinishReason::Length,
-            "cancelled" => return ProviderFinishReason::Cancelled,
-            "error" => return ProviderFinishReason::Error,
-            _ => {}
-        }
+    match raw_finish_reason {
+        Some("tool_calls" | "function_call") => ProviderFinishReason::ToolCalls,
+        Some("length" | "max_tokens") => ProviderFinishReason::Length,
+        Some("stop") | None => ProviderFinishReason::Stop,
+        Some(_) => ProviderFinishReason::Error,
     }
-    ProviderFinishReason::Stop
 }
