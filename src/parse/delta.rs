@@ -271,15 +271,15 @@ fn accumulate_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
             for (key, value) in in_obj {
                 if key == frag_key {
                     if let Some(frag) = value.as_str() {
-                        let prev = last_obj
-                            .get(frag_key)
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        last_obj
-                            .insert(frag_key.to_owned(), Value::String(format!("{prev}{frag}")));
+                        if let Some(Value::String(existing)) = last_obj.get_mut(frag_key) {
+                            existing.push_str(frag);
+                        } else {
+                            last_obj.insert(frag_key.to_owned(), Value::String(frag.to_owned()));
+                        }
                     }
-                } else if !value.is_null() || !last_obj.contains_key(key) {
+                } else if (!value.is_null() && last_obj.get(key) != Some(value))
+                    || !last_obj.contains_key(key)
+                {
                     last_obj.insert(key.clone(), value.clone());
                 }
             }
@@ -288,4 +288,119 @@ fn accumulate_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
     }
 
     details.push(incoming.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::accumulate_reasoning_detail;
+
+    #[test]
+    fn reasoning_detail_fragments_append_in_place_without_per_chunk_reallocation() {
+        const CHUNKS: usize = 2_000;
+        const FRAGMENT: &str = "aaaaaaaaaa";
+
+        for (detail_type, field) in [("reasoning.text", "text"), ("reasoning.summary", "summary")] {
+            let chunk = json!({
+                "type": detail_type,
+                "index": 0,
+                field: FRAGMENT,
+            });
+            let mut details = Vec::new();
+            let mut prev_addr: Option<usize> = None;
+            let mut reallocations = 0usize;
+
+            for _ in 0..CHUNKS {
+                accumulate_reasoning_detail(&mut details, &chunk);
+                let current_addr = details
+                    .last()
+                    .and_then(|entry| entry.get(field))
+                    .and_then(Value::as_str)
+                    .expect("accumulated fragment string")
+                    .as_ptr()
+                    .addr();
+                if let Some(prev) = prev_addr {
+                    if current_addr != prev {
+                        reallocations += 1;
+                    }
+                }
+                prev_addr = Some(current_addr);
+            }
+
+            assert_eq!(details.len(), 1);
+            assert_eq!(
+                details[0].get(field).and_then(Value::as_str),
+                Some(FRAGMENT.repeat(CHUNKS).as_str())
+            );
+            assert!(
+                reallocations <= 64,
+                "expected amortized O(log N) buffer reallocations for {detail_type}, got {reallocations} across {CHUNKS} chunks"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_detail_fragments_handle_missing_null_and_distinct_entries() {
+        let mut details = Vec::new();
+
+        // Missing initial fragment field followed by streamed text and a signature-only delta.
+        accumulate_reasoning_detail(&mut details, &json!({"type": "reasoning.text", "index": 0}));
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.text", "index": 0, "text": "hello"}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.text", "index": 0, "text": " world"}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.text", "index": 0, "text": null, "signature": "sig-1"}),
+        );
+
+        // Initial null fragment field replaced on first string delta, then appended in place.
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-1", "summary": null}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-1", "summary": "part-a"}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-1", "summary": "-part-b"}),
+        );
+
+        // Conflicting non-null id starts a distinct entry even at the same type and index.
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-2", "summary": "other"}),
+        );
+
+        assert_eq!(
+            details,
+            vec![
+                json!({
+                    "type": "reasoning.text",
+                    "index": 0,
+                    "text": "hello world",
+                    "signature": "sig-1",
+                }),
+                json!({
+                    "type": "reasoning.summary",
+                    "index": 1,
+                    "id": "rs-1",
+                    "summary": "part-a-part-b",
+                }),
+                json!({
+                    "type": "reasoning.summary",
+                    "index": 1,
+                    "id": "rs-2",
+                    "summary": "other",
+                }),
+            ]
+        );
+    }
 }

@@ -1869,3 +1869,71 @@ async fn aborted_or_cancelled_turns_suppress_tool_calls_and_preserve_finish_reas
     );
     assert!(unknown.replay_payload.is_none());
 }
+
+#[tokio::test]
+async fn streamed_reasoning_details_accumulate_many_fragments_losslessly() {
+    const FRAGMENTS_PER_KIND: usize = 2_000;
+    const PIECE: &str = "aaaaaaaaaa";
+
+    let mut body = String::new();
+    for _ in 0..FRAGMENTS_PER_KIND {
+        body.push_str(
+            "data: {\"id\":\"gen-many\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"aaaaaaaaaa\"}]}}]}\n\n",
+        );
+    }
+    for _ in 0..FRAGMENTS_PER_KIND {
+        body.push_str(
+            "data: {\"id\":\"gen-many\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"index\":1,\"summary\":\"aaaaaaaaaa\"}]}}]}\n\n",
+        );
+    }
+    body.push_str(
+        "data: {\"id\":\"gen-many\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    body.push_str("data: [DONE]\n\n");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain_task = tokio::spawn(async move {
+        let mut reasoning_deltas = 0usize;
+        while let Some(event) = rx.recv().await {
+            if matches!(event, ProviderEvent::ReasoningDelta { .. }) {
+                reasoning_deltas += 1;
+            }
+        }
+        reasoning_deltas
+    });
+
+    let outcome = parse_openrouter_stream(
+        body.as_bytes(),
+        &parse_ctx(),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+    )
+    .await
+    .expect("large streamed reasoning_details turn parses cleanly");
+    drop(tx);
+
+    let reasoning_deltas = drain_task.await.expect("drain task join");
+    assert_eq!(reasoning_deltas, FRAGMENTS_PER_KIND * 2);
+
+    let expected = PIECE.repeat(FRAGMENTS_PER_KIND);
+    let replay = outcome
+        .replay_payload
+        .expect("replay payload holds accumulated reasoning_details");
+    assert_eq!(replay.reasoning_details.len(), 2);
+    assert_eq!(
+        replay.reasoning_details[0]
+            .get("text")
+            .and_then(Value::as_str),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        replay.reasoning_details[1]
+            .get("summary")
+            .and_then(Value::as_str),
+        Some(expected.as_str())
+    );
+    assert!(outcome.turn.assistant_content.iter().any(|block| matches!(
+        block,
+        ContentBlock::Reasoning { text, .. } if text.len() == expected.len() * 2
+    )));
+}
