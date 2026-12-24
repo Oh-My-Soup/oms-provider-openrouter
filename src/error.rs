@@ -3,9 +3,9 @@
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::call_correlation::MalformedCorrelationKind;
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
-    ResponseFrameError, SseUtf8Error, UnresolvedContribution, WireCallIdConflict,
-    scrub_error_label,
+    ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
+    ReplayDigestMismatch, ResponseFrameError, SseUtf8Error, UnresolvedContribution,
+    WireCallIdConflict, scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -67,6 +67,10 @@ pub enum OpenRouterError {
     /// A stored replay payload was changed.
     #[error("replay payload integrity error: {0}")]
     ReplayIntegrity(#[from] ReplayDigestMismatch),
+
+    /// Multimodal inline image validation, resolution, or wire encoding failure.
+    #[error("image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
@@ -132,6 +136,15 @@ impl From<OpenRouterError> for SdkError {
             OpenRouterError::InvalidConfig(msg) | OpenRouterError::InvalidGenerationId(msg) => {
                 Self::InvalidArgument(msg)
             }
+            OpenRouterError::ImageEncode(ref err) => match err {
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. } => {
+                    Self::InvalidArgument(err.to_string())
+                }
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(err.to_string()),
+            },
             OpenRouterError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

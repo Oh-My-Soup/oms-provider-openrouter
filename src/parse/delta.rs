@@ -5,8 +5,12 @@ use oms_provider_support::{ThinkingCallback, scrub_error_label};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::stream::{
-    OpenRouterStreamAccumulator, PendingToolCall, emit_thinking_delta, send_event,
+use super::{
+    ParseContext,
+    stream::{
+        OpenRouterStreamAccumulator, PendingToolCall, emit_text_delta, emit_thinking_delta,
+        emit_tool_args_delta,
+    },
 };
 use crate::{
     config::LogicalCallIdAllocator,
@@ -15,6 +19,7 @@ use crate::{
 
 pub(super) async fn ingest_delta_or_message(
     acc: &mut OpenRouterStreamAccumulator,
+    ctx: &ParseContext,
     obj: &Value,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
@@ -39,7 +44,7 @@ pub(super) async fn ingest_delta_or_message(
         });
 
     if let Some(r_delta) = explicit_reasoning {
-        emit_thinking_delta(acc, r_delta, event_tx, thinking_cb).await?;
+        emit_thinking_delta(acc, ctx, r_delta, event_tx, thinking_cb).await?;
     }
 
     // 2. OpenRouter `delta.reasoning_details` array (`reasoning.text`, `reasoning.summary`,
@@ -60,7 +65,7 @@ pub(super) async fn ingest_delta_or_message(
                     _ => None,
                 };
                 if let Some(text) = fragment.filter(|piece| !piece.is_empty()) {
-                    emit_thinking_delta(acc, text, event_tx, thinking_cb).await?;
+                    emit_thinking_delta(acc, ctx, text, event_tx, thinking_cb).await?;
                 }
             }
         }
@@ -71,17 +76,10 @@ pub(super) async fn ingest_delta_or_message(
         if !content_str.is_empty() {
             let split = acc.think_splitter.push(content_str);
             if !split.thinking_delta.is_empty() {
-                emit_thinking_delta(acc, &split.thinking_delta, event_tx, thinking_cb).await?;
+                emit_thinking_delta(acc, ctx, &split.thinking_delta, event_tx, thinking_cb).await?;
             }
             if !split.text_delta.is_empty() {
-                acc.text_buf.push_str(&split.text_delta);
-                send_event(
-                    event_tx,
-                    ProviderEvent::TextDelta {
-                        delta: split.text_delta,
-                    },
-                )
-                .await?;
+                emit_text_delta(acc, ctx, split.text_delta, event_tx).await?;
             }
         }
     } else if let Some(parts) = obj.get("content").and_then(Value::as_array) {
@@ -95,7 +93,7 @@ pub(super) async fn ingest_delta_or_message(
                         .and_then(Value::as_str)
                         .filter(|thinking| !thinking.is_empty())
                     {
-                        emit_thinking_delta(acc, thinking, event_tx, thinking_cb).await?;
+                        emit_thinking_delta(acc, ctx, thinking, event_tx, thinking_cb).await?;
                     }
                 }
                 "refusal" => {
@@ -116,6 +114,7 @@ pub(super) async fn ingest_delta_or_message(
                             if !split.thinking_delta.is_empty() {
                                 emit_thinking_delta(
                                     acc,
+                                    ctx,
                                     &split.thinking_delta,
                                     event_tx,
                                     thinking_cb,
@@ -123,14 +122,7 @@ pub(super) async fn ingest_delta_or_message(
                                 .await?;
                             }
                             if !split.text_delta.is_empty() {
-                                acc.text_buf.push_str(&split.text_delta);
-                                send_event(
-                                    event_tx,
-                                    ProviderEvent::TextDelta {
-                                        delta: split.text_delta,
-                                    },
-                                )
-                                .await?;
+                                emit_text_delta(acc, ctx, split.text_delta, event_tx).await?;
                             }
                         }
                     }
@@ -229,14 +221,8 @@ pub(super) async fn ingest_delta_or_message(
             };
 
             if !fn_args_delta.is_empty() {
-                send_event(
-                    event_tx,
-                    ProviderEvent::ToolCallArgumentsDelta {
-                        logical_call_id: logical_id,
-                        delta_json: fn_args_delta.to_owned(),
-                    },
-                )
-                .await?;
+                emit_tool_args_delta(acc, ctx, logical_id, fn_args_delta.to_owned(), event_tx)
+                    .await?;
             }
         }
     }

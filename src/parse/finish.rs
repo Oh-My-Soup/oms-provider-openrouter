@@ -19,7 +19,8 @@ use tokio::sync::mpsc;
 use super::{
     OpenRouterCallCorrelation, OpenRouterReplayPayload, OpenRouterTurnOutcome, ParseContext,
     stream::{
-        OpenRouterStreamAccumulator, PendingToolCall, ReplyEnd, emit_thinking_delta, send_event,
+        OpenRouterStreamAccumulator, PendingToolCall, ReplyEnd, emit_text_delta,
+        emit_thinking_delta, send_event,
     },
 };
 use crate::{
@@ -28,26 +29,55 @@ use crate::{
     model_rules::{accepts_reasoning_of, model_capabilities, model_family},
 };
 
-pub(super) async fn finalize_openrouter_turn(
+/// Finalized turn whose terminal events have not yet been sent downstream so benign empty
+/// completions can be discarded and retried without duplicating terminal events (`R9`, `R13`).
+pub(crate) struct PendingTurnOutcome {
+    pub(crate) outcome: OpenRouterTurnOutcome,
+    pub(crate) emitted_any_delta: bool,
+    pending_events: Vec<ProviderEvent>,
+}
+
+impl PendingTurnOutcome {
+    /// Emit all buffered terminal events downstream in canonical order and return the outcome.
+    pub(crate) async fn commit(
+        self,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+        for event in self.pending_events {
+            send_event(event_tx, event).await?;
+        }
+        Ok(self.outcome)
+    }
+}
+
+pub(super) async fn finalize_openrouter_turn_uncommitted(
     mut acc: OpenRouterStreamAccumulator,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+) -> Result<PendingTurnOutcome, OpenRouterError> {
     let flushed = acc.think_splitter.finish();
     if !flushed.thinking_delta.is_empty() {
-        emit_thinking_delta(&mut acc, &flushed.thinking_delta, event_tx, thinking_cb).await?;
-    }
-    if !flushed.text_delta.is_empty() {
-        acc.text_buf.push_str(&flushed.text_delta);
-        send_event(
+        emit_thinking_delta(
+            &mut acc,
+            ctx,
+            &flushed.thinking_delta,
             event_tx,
-            ProviderEvent::TextDelta {
-                delta: flushed.text_delta,
-            },
+            thinking_cb,
         )
         .await?;
+    }
+    if !flushed.text_delta.is_empty() {
+        emit_text_delta(&mut acc, ctx, flushed.text_delta, event_tx).await?;
+    }
+
+    let mut pending_events: Vec<ProviderEvent> = Vec::new();
+    if !acc.emit_state.is_acknowledged() {
+        pending_events.push(ProviderEvent::RequestAcknowledged {
+            response_id: acc.response_id.clone(),
+            acknowledged_at_unix_ms: ctx.now_unix_ms,
+        });
     }
 
     let usage = acc.usage.unwrap_or_default();
@@ -75,17 +105,13 @@ pub(super) async fn finalize_openrouter_turn(
             };
             (Some("refusal".to_owned()), msg)
         };
-        send_event(
-            event_tx,
-            ProviderEvent::RefusalDiagnostic {
-                message,
-                provider_code,
-            },
-        )
-        .await?;
+        pending_events.push(ProviderEvent::RefusalDiagnostic {
+            message,
+            provider_code,
+        });
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            pending_events.push(ProviderEvent::UsageUpdate(usage));
         }
 
         let finish_reason = if is_content_filter {
@@ -103,14 +129,18 @@ pub(super) async fn finalize_openrouter_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
-        return Ok(OpenRouterTurnOutcome {
-            turn,
-            inline_cost_usd: acc.inline_cost_usd,
-            upstream_provider: acc.upstream_provider,
-            native_finish_reason: acc.native_finish_reason,
-            keepalive_comments_seen: acc.keepalive_comments_seen,
-            replay_payload: None,
+        pending_events.push(ProviderEvent::Completed(turn.clone()));
+        return Ok(PendingTurnOutcome {
+            outcome: OpenRouterTurnOutcome {
+                turn,
+                inline_cost_usd: acc.inline_cost_usd,
+                upstream_provider: acc.upstream_provider,
+                native_finish_reason: acc.native_finish_reason,
+                keepalive_comments_seen: acc.keepalive_comments_seen,
+                replay_payload: None,
+            },
+            emitted_any_delta: acc.emit_state.emitted_any_delta(),
+            pending_events,
         });
     }
 
@@ -128,7 +158,7 @@ pub(super) async fn finalize_openrouter_turn(
         }
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            pending_events.push(ProviderEvent::UsageUpdate(usage));
         }
 
         let turn = ProviderTurnResult {
@@ -140,14 +170,18 @@ pub(super) async fn finalize_openrouter_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
-        return Ok(OpenRouterTurnOutcome {
-            turn,
-            inline_cost_usd: acc.inline_cost_usd,
-            upstream_provider: acc.upstream_provider,
-            native_finish_reason: acc.native_finish_reason,
-            keepalive_comments_seen: acc.keepalive_comments_seen,
-            replay_payload: None,
+        pending_events.push(ProviderEvent::Completed(turn.clone()));
+        return Ok(PendingTurnOutcome {
+            outcome: OpenRouterTurnOutcome {
+                turn,
+                inline_cost_usd: acc.inline_cost_usd,
+                upstream_provider: acc.upstream_provider,
+                native_finish_reason: acc.native_finish_reason,
+                keepalive_comments_seen: acc.keepalive_comments_seen,
+                replay_payload: None,
+            },
+            emitted_any_delta: acc.emit_state.emitted_any_delta(),
+            pending_events,
         });
     }
 
@@ -228,11 +262,11 @@ pub(super) async fn finalize_openrouter_turn(
     }
 
     for spec in &tool_calls {
-        send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
+        pending_events.push(ProviderEvent::ToolCallProposed(spec.clone()));
     }
 
     if has_usage {
-        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        pending_events.push(ProviderEvent::UsageUpdate(usage));
     }
 
     let (replay_attachments, replay_payload) = build_replay_attachments(
@@ -248,11 +282,7 @@ pub(super) async fn finalize_openrouter_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        send_event(
-            event_tx,
-            ProviderEvent::ReplayAttachmentProduced(att.clone()),
-        )
-        .await?;
+        pending_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
     }
 
     let finish_reason =
@@ -268,15 +298,19 @@ pub(super) async fn finalize_openrouter_turn(
         continuation: None,
     };
 
-    send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
+    pending_events.push(ProviderEvent::Completed(turn.clone()));
 
-    Ok(OpenRouterTurnOutcome {
-        turn,
-        inline_cost_usd: acc.inline_cost_usd,
-        upstream_provider: acc.upstream_provider,
-        native_finish_reason: acc.native_finish_reason,
-        keepalive_comments_seen: acc.keepalive_comments_seen,
-        replay_payload,
+    Ok(PendingTurnOutcome {
+        outcome: OpenRouterTurnOutcome {
+            turn,
+            inline_cost_usd: acc.inline_cost_usd,
+            upstream_provider: acc.upstream_provider,
+            native_finish_reason: acc.native_finish_reason,
+            keepalive_comments_seen: acc.keepalive_comments_seen,
+            replay_payload,
+        },
+        emitted_any_delta: acc.emit_state.emitted_any_delta(),
+        pending_events,
     })
 }
 

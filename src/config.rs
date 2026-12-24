@@ -6,7 +6,7 @@ use std::fmt;
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -308,6 +308,9 @@ pub struct OpenRouterConfig {
     /// Whether to include `"stream_options": { "include_usage": true }` and `"usage": { "include": true }`.
     #[serde(default = "default_true")]
     pub include_usage: bool,
+    /// Bounded pre-delta transient HTTP and empty-completion retry policy (`R9`, `R13`).
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 #[expect(
@@ -341,6 +344,7 @@ impl fmt::Debug for OpenRouterConfig {
             .field("timeout_ms", &self.timeout_ms)
             .field("stream", &self.stream)
             .field("include_usage", &self.include_usage)
+            .field("retry_policy", &self.retry_policy)
             .finish()
     }
 }
@@ -394,6 +398,7 @@ impl OpenRouterConfig {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stream: true,
             include_usage: true,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -505,6 +510,11 @@ impl OpenRouterConfig {
 
     pub fn with_include_usage(mut self, include_usage: bool) -> Self {
         self.include_usage = include_usage;
+        self
+    }
+
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 
