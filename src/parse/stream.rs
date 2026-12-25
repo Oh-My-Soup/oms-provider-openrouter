@@ -330,7 +330,8 @@ async fn ingest_chunk_object(
             if let Some(fr) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
-                .filter(|reason| !reason.trim().is_empty())
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
             {
                 acc.finish_reason_raw = Some(fr.to_owned());
             }

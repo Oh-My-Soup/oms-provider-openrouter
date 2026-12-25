@@ -2,7 +2,7 @@
 
 use oms_contracts::ProviderEvent;
 use oms_provider_support::{ThinkingCallback, scrub_error_label};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use super::stream::{
@@ -268,24 +268,154 @@ fn accumulate_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
             _ => true,
         };
         if same_type && same_index && compatible_id {
-            for (key, value) in in_obj {
-                if key == frag_key {
-                    if let Some(frag) = value.as_str() {
-                        let prev = last_obj
-                            .get(frag_key)
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        last_obj
-                            .insert(frag_key.to_owned(), Value::String(format!("{prev}{frag}")));
-                    }
-                } else if !value.is_null() || !last_obj.contains_key(key) {
-                    last_obj.insert(key.clone(), value.clone());
-                }
-            }
+            merge_reasoning_fragment(last_obj, in_obj, frag_key);
             return;
         }
     }
 
     details.push(incoming.clone());
+}
+
+/// Append the fragment in `incoming` to `entry`, and take over its other fields.
+fn merge_reasoning_fragment(
+    entry: &mut Map<String, Value>,
+    incoming: &Map<String, Value>,
+    fragment_field: &str,
+) {
+    for (key, value) in incoming {
+        if key != fragment_field {
+            if (!value.is_null() && entry.get(key) != Some(value)) || !entry.contains_key(key) {
+                entry.insert(key.clone(), value.clone());
+            }
+            continue;
+        }
+
+        let Some(fragment) = value.as_str() else {
+            continue;
+        };
+
+        if let Some(Value::String(existing)) = entry.get_mut(fragment_field) {
+            existing.push_str(fragment);
+        } else {
+            entry.insert(
+                fragment_field.to_owned(),
+                Value::String(fragment.to_owned()),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::accumulate_reasoning_detail;
+
+    #[test]
+    fn reasoning_detail_fragments_append_in_place_without_per_chunk_reallocation() {
+        const CHUNKS: usize = 2_000;
+        const FRAGMENT: &str = "aaaaaaaaaa";
+
+        for (detail_type, field) in [("reasoning.text", "text"), ("reasoning.summary", "summary")] {
+            let chunk = json!({
+                "type": detail_type,
+                "index": 0,
+                field: FRAGMENT,
+            });
+            let mut details = Vec::new();
+            let mut prev_addr: Option<usize> = None;
+            let mut reallocations = 0usize;
+
+            for _ in 0..CHUNKS {
+                accumulate_reasoning_detail(&mut details, &chunk);
+                let current_addr = details
+                    .last()
+                    .and_then(|entry| entry.get(field))
+                    .and_then(Value::as_str)
+                    .expect("accumulated fragment string")
+                    .as_ptr()
+                    .addr();
+                if let Some(prev) = prev_addr {
+                    if current_addr != prev {
+                        reallocations += 1;
+                    }
+                }
+                prev_addr = Some(current_addr);
+            }
+
+            assert_eq!(details.len(), 1);
+            assert_eq!(
+                details[0].get(field).and_then(Value::as_str),
+                Some(FRAGMENT.repeat(CHUNKS).as_str())
+            );
+            assert!(
+                reallocations <= 64,
+                "expected amortized O(log N) buffer reallocations for {detail_type}, got {reallocations} across {CHUNKS} chunks"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_detail_fragments_handle_missing_null_and_distinct_entries() {
+        let mut details = Vec::new();
+
+        // Missing initial fragment field followed by streamed text and a signature-only delta.
+        accumulate_reasoning_detail(&mut details, &json!({"type": "reasoning.text", "index": 0}));
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.text", "index": 0, "text": "hello"}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.text", "index": 0, "text": " world"}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.text", "index": 0, "text": null, "signature": "sig-1"}),
+        );
+
+        // Initial null fragment field replaced on first string delta, then appended in place.
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-1", "summary": null}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-1", "summary": "part-a"}),
+        );
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-1", "summary": "-part-b"}),
+        );
+
+        // Conflicting non-null id starts a distinct entry even at the same type and index.
+        accumulate_reasoning_detail(
+            &mut details,
+            &json!({"type": "reasoning.summary", "index": 1, "id": "rs-2", "summary": "other"}),
+        );
+
+        assert_eq!(
+            details,
+            vec![
+                json!({
+                    "type": "reasoning.text",
+                    "index": 0,
+                    "text": "hello world",
+                    "signature": "sig-1",
+                }),
+                json!({
+                    "type": "reasoning.summary",
+                    "index": 1,
+                    "id": "rs-1",
+                    "summary": "part-a-part-b",
+                }),
+                json!({
+                    "type": "reasoning.summary",
+                    "index": 1,
+                    "id": "rs-2",
+                    "summary": "other",
+                }),
+            ]
+        );
+    }
 }
