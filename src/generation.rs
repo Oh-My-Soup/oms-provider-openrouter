@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{CredentialScope, HttpBrokerRequest};
-use oms_provider_support::scrub_error_label;
+use oms_provider_support::{classify_retryable_status, scrub_error_label};
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,9 +83,7 @@ pub fn build_generation_stats_request(
 
     let base_endpoint = config.resolved_generation_endpoint();
     let mut parsed_url = Url::parse(&base_endpoint).map_err(|error| {
-        OpenRouterError::InvalidConfig(format!(
-            "invalid OpenRouter generation endpoint `{base_endpoint}`: {error}"
-        ))
+        OpenRouterError::InvalidConfig(format!("invalid OpenRouter generation endpoint: {error}"))
     })?;
     parsed_url.set_query(None);
     parsed_url.query_pairs_mut().append_pair("id", validated_id);
@@ -232,7 +230,8 @@ pub async fn fetch_generation_stats(
             status: http_resp.status,
             provider_code,
             body_excerpt,
-            retryable: false,
+            retryable: !context_overflow
+                && classify_retryable_status(http_resp.status).is_retryable(),
             retry_after: None,
             context_overflow,
         });

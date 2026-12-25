@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, iter};
 
 use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
 use oms_provider_support::{
-    ReplayPayloadStore, SseDecoder, SseFrame, ThinkTagStreamSplitter, ThinkingCallback,
-    TurnAckTracker, parse_chat_token_usage,
+    SseDecoder, SseFrame, ThinkTagStreamSplitter, ThinkingCallback, TurnAckTracker,
+    parse_chat_token_usage,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -129,14 +129,8 @@ where
     I: IntoIterator<Item = &'a [u8]>,
 {
     let mut decoder = SseDecoder::new();
-    let mut parser = OpenRouterFrameParser::new(
-        ctx,
-        id_alloc,
-        event_tx,
-        thinking_cb,
-        None,
-        TurnAckTracker::new(),
-    );
+    let mut parser =
+        OpenRouterFrameParser::new(ctx, id_alloc, event_tx, thinking_cb, TurnAckTracker::new());
 
     for chunk in chunks {
         decoder.push(chunk);
@@ -161,7 +155,6 @@ pub(crate) struct OpenRouterFrameParser<'a> {
     id_alloc: &'a LogicalCallIdAllocator,
     event_tx: &'a mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&'a ThinkingCallback>,
-    replay_store: Option<&'a dyn ReplayPayloadStore>,
     acc: OpenRouterStreamAccumulator,
     is_done: bool,
 }
@@ -172,7 +165,6 @@ impl<'a> OpenRouterFrameParser<'a> {
         id_alloc: &'a LogicalCallIdAllocator,
         event_tx: &'a mpsc::Sender<ProviderEvent>,
         thinking_cb: Option<&'a ThinkingCallback>,
-        replay_store: Option<&'a dyn ReplayPayloadStore>,
         ack_tracker: TurnAckTracker,
     ) -> Self {
         Self {
@@ -180,7 +172,6 @@ impl<'a> OpenRouterFrameParser<'a> {
             id_alloc,
             event_tx,
             thinking_cb,
-            replay_store,
             acc: OpenRouterStreamAccumulator::new(ack_tracker, false),
             is_done: false,
         }
@@ -229,14 +220,8 @@ impl<'a> OpenRouterFrameParser<'a> {
                 emit_state: self.acc.emit_state,
             });
         }
-        finalize_openrouter_turn_uncommitted(
-            self.acc,
-            self.ctx,
-            self.event_tx,
-            self.thinking_cb,
-            self.replay_store,
-        )
-        .await
+        finalize_openrouter_turn_uncommitted(self.acc, self.ctx, self.event_tx, self.thinking_cb)
+            .await
     }
 
     /// End the reply, commit terminal events, and return the turn.
@@ -248,7 +233,7 @@ impl<'a> OpenRouterFrameParser<'a> {
         self.finish_uncommitted(keepalive_comments_seen)
             .await
             .map_err(|failure| failure.error)?
-            .commit(event_tx)
+            .commit(event_tx, None)
             .await
     }
 }
@@ -288,24 +273,22 @@ pub async fn parse_openrouter_body(
         id_alloc,
         event_tx,
         thinking_cb,
-        None,
         TurnAckTracker::new(),
     )
     .await
     .map_err(|failure| failure.error)?
-    .commit(event_tx)
+    .commit(event_tx, None)
     .await
 }
 
-/// Like [`parse_openrouter_body`], keeping the replay payload in `replay_store` and deferring
-/// terminal events until committed so benign empty completions can retry cleanly.
+/// Like [`parse_openrouter_body`], keeping back the replay payload and the terminal events until
+/// they are committed, so benign empty completions can retry cleanly.
 pub(crate) async fn parse_openrouter_body_uncommitted(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
     ack_tracker: TurnAckTracker,
 ) -> Result<PendingTurnOutcome, BodyParseError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| BodyParseError {
@@ -347,7 +330,7 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
             emit_state: acc.emit_state,
         });
     }
-    finalize_openrouter_turn_uncommitted(acc, ctx, event_tx, thinking_cb, replay_store).await
+    finalize_openrouter_turn_uncommitted(acc, ctx, event_tx, thinking_cb).await
 }
 
 async fn process_sse_frame(

@@ -216,8 +216,12 @@ pub(crate) fn read_openrouter_error(
 ) -> (Option<String>, String, bool) {
     let (code, message) = ERROR_FORMAT.read_error(error, default_message);
     let metadata_error_type = extract_metadata_error_type(error);
-    let context_overflow =
-        is_openrouter_context_overflow(None, code.as_deref(), metadata_error_type, &message);
+    let context_overflow = is_openrouter_context_overflow(
+        http_error_status(code.as_deref()),
+        code.as_deref(),
+        metadata_error_type,
+        &message,
+    );
     let effective_code = code.or_else(|| metadata_error_type.map(scrub_error_label));
     (effective_code, message, context_overflow)
 }
@@ -274,8 +278,14 @@ pub(crate) fn is_openrouter_context_overflow(
         || lower.contains("exceeds the context")
 }
 
+/// HTTP error status in a numeric `code`. Other numbers are not a status.
+fn http_error_status(code: Option<&str>) -> Option<u16> {
+    let status = code?.trim().parse::<u16>().ok()?;
+    (400..600).contains(&status).then_some(status)
+}
+
 pub(crate) fn parse_provider_error_status(code: Option<&str>, context_overflow: bool) -> u16 {
-    if let Some(status) = code.map(str::trim).and_then(|raw| raw.parse::<u16>().ok()) {
+    if let Some(status) = http_error_status(code) {
         return status;
     }
     if context_overflow {
@@ -303,7 +313,7 @@ pub(crate) fn is_retryable_provider_error(code: Option<&str>, context_overflow: 
     if context_overflow {
         return false;
     }
-    if let Some(status) = code.map(str::trim).and_then(|raw| raw.parse::<u16>().ok()) {
+    if let Some(status) = http_error_status(code) {
         return classify_retryable_status(status).is_retryable();
     }
     matches!(

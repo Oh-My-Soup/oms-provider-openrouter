@@ -35,7 +35,10 @@ use oms_provider_openrouter::{
     OpenRouterConfig, OpenRouterError, OpenRouterProvider, OpenRouterProviderPreferences,
     ProviderSort, RetryPolicy, encode_openrouter_request_with_options,
 };
-use oms_provider_support::media::{MAX_INLINE_IMAGE_BYTES, encode_base64};
+use oms_provider_support::{
+    InMemoryReplayPayloadStore, ReplayPayloadStore,
+    media::{MAX_INLINE_IMAGE_BYTES, encode_base64},
+};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
@@ -879,7 +882,10 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
     )
     .with_retry_policy(fast_retry_policy(1, 2));
 
-    let provider = OpenRouterProvider::new(config, broker).expect("provider");
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let provider = OpenRouterProvider::new(config, broker)
+        .expect("provider")
+        .with_replay_store(Arc::clone(&replay_store) as Arc<dyn ReplayPayloadStore>);
     let plan = make_plan(
         "openai/gpt-4o",
         vec![user_message(
@@ -901,6 +907,12 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
 
     let events = drain_events(rx).await;
     assert_eq!(turn.response_id.as_deref(), Some("gen-answer"));
+    assert_eq!(
+        replay_store.len(),
+        1,
+        "the discarded reply must not leave a payload in the store"
+    );
+    assert!(replay_store.contains(&turn.replay_attachments[0].payload_ref));
     // `turn.usage` reflects only the final reply so runtime context-size tracking is not inflated.
     assert_eq!(turn.usage.input_tokens, 12);
     assert_eq!(turn.usage.output_tokens, 3);
@@ -2015,6 +2027,53 @@ async fn connection_lost_retries_and_recovers_while_timed_out_fails_immediately(
         err,
         OpenRouterError::Broker(SdkError::TimedOut(_))
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_retry_delay_of_a_broker_rejection_is_honored() {
+    let throttled = || {
+        Err(SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(Duration::from_secs(17)),
+            context_overflow: false,
+            message: "slow down".to_owned(),
+        })
+    };
+    let broker = Arc::new(TransportScriptedBroker::default());
+    broker
+        .outcomes
+        .lock()
+        .expect("lock")
+        .extend([throttled(), throttled()]);
+    let provider = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-throttled").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::default().with_max_attempts(2)),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let plan = make_plan(
+        "openai/gpt-4o",
+        vec![user_message(
+            1,
+            vec![ContentBlock::Text {
+                text: "wait".to_owned(),
+            }],
+        )],
+    );
+
+    let (tx, _rx) = mpsc::channel(8);
+    let started = tokio::time::Instant::now();
+    provider
+        .stream_turn_typed(plan, tx)
+        .await
+        .expect_err("both requests are refused");
+    assert_eq!(broker.attempts.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= Duration::from_secs(17));
 }
 
 #[test]

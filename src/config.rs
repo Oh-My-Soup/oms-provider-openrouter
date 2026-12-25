@@ -320,8 +320,12 @@ pub struct OpenRouterConfig {
 impl fmt::Debug for OpenRouterConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenRouterConfig")
-            .field("endpoint_url", &self.endpoint_url)
-            .field("generation_endpoint_url", &self.generation_endpoint_url)
+            // An address that was not validated yet can contain a password or a key.
+            .field("endpoint_url", &"<REDACTED>")
+            .field(
+                "generation_endpoint_url",
+                &self.generation_endpoint_url.as_ref().map(|_| "<REDACTED>"),
+            )
             .field("model", &self.model)
             .field("account_affinity", &self.account_affinity)
             .field("secret_handle", &"<REDACTED>")
@@ -608,6 +612,11 @@ fn validate_http_url(field: &str, raw: &str) -> Result<(), OpenRouterError> {
     if parsed.host_str().is_none() {
         return Err(OpenRouterError::InvalidConfig(format!(
             "{field} is missing a host"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(OpenRouterError::InvalidConfig(format!(
+            "{field} must not include query parameters or fragments"
         )));
     }
     Ok(())

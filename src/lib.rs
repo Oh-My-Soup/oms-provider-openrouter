@@ -45,9 +45,11 @@ pub use config::{
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedOpenRouterRequest,
     ImageEncodeError, ImagePayloadResolver, InMemoryContributionResolver,
-    InMemoryImagePayloadResolver, MAX_OPENROUTER_STOP_SEQUENCES, build_openrouter_headers,
-    compute_projection_digest, effective_model, encode_openrouter_request,
-    encode_openrouter_request_with_options, encode_tool_descriptor, encode_tool_outcome,
+    InMemoryImagePayloadResolver, MAX_OPENROUTER_STOP_SEQUENCES,
+    OPENROUTER_MAX_REQUEST_IMAGE_BASE64_BYTES, OPENROUTER_MAX_REQUEST_IMAGES,
+    build_openrouter_headers, compute_projection_digest, effective_model,
+    encode_openrouter_request, encode_openrouter_request_with_options, encode_tool_descriptor,
+    encode_tool_outcome,
 };
 pub use error::{MalformedCorrelationKind, OpenRouterError};
 pub use generation::{

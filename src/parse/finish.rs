@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, ModuleId, PROVIDER_ATTACHMENT_VERSION,
+    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, ModuleId, PROVIDER_ATTACHMENT_VERSION,
     ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
     ReplayMode, TokenUsage, ToolCallSpec,
 };
 use oms_provider_support::{
     ReplayPayloadStore, ThinkingCallback,
     call_correlation::{NativeCall, NativeCallIdFault, check_native_call_ids},
-    scrub_error_label, store_verified_payload,
+    scrub_error_label,
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -29,12 +29,14 @@ use crate::{
     model_rules::{accepts_reasoning_of, model_capabilities, model_family},
 };
 
-/// Finalized turn whose terminal events have not yet been sent downstream so benign empty
-/// completions can be discarded and retried without duplicating terminal events (`R9`, `R13`).
+/// Finalized turn whose terminal events and replay payload are kept back, so benign empty
+/// completions can be discarded and retried without duplicate events or unused payloads in the
+/// [`ReplayPayloadStore`] (`R9`, `R13`).
 pub(crate) struct PendingTurnOutcome {
     pub(crate) outcome: OpenRouterTurnOutcome,
     pub(crate) emit_state: StreamEmitState,
     pub(crate) has_usage: bool,
+    pending_replay_blob: Option<(BlobRef, Vec<u8>)>,
     pending_events: Vec<ProviderEvent>,
 }
 
@@ -45,13 +47,10 @@ impl PendingTurnOutcome {
     /// [`OpenRouterTurnOutcome::inline_cost_usd`].
     pub(crate) fn add_discarded_accounting(
         &mut self,
-        discarded_usage: TokenUsage,
-        had_discarded_usage: bool,
+        discarded_usage: Option<TokenUsage>,
         discarded_cost_usd: Option<f64>,
     ) {
-        if had_discarded_usage {
-            self.outcome.discarded_empty_usage = Some(discarded_usage);
-        }
+        self.outcome.discarded_empty_usage = discarded_usage;
 
         if let Some(extra_cost) = discarded_cost_usd.filter(|cost| cost.is_finite()) {
             self.outcome.inline_cost_usd = Some(match self.outcome.inline_cost_usd {
@@ -61,11 +60,16 @@ impl PendingTurnOutcome {
         }
     }
 
-    /// Emit all buffered terminal events downstream in canonical order and return the outcome.
+    /// Store the replay payload, emit all buffered terminal events downstream in canonical order
+    /// and return the outcome.
     pub(crate) async fn commit(
         self,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        replay_store: Option<&dyn ReplayPayloadStore>,
     ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
+        if let (Some((blob_ref, bytes)), Some(store)) = (self.pending_replay_blob, replay_store) {
+            store.store_bytes(blob_ref, bytes);
+        }
         for event in self.pending_events {
             send_event(event_tx, event).await?;
         }
@@ -78,7 +82,6 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<PendingTurnOutcome, BodyParseError> {
     let flushed = acc.think_splitter.finish();
     if !flushed.thinking_delta.is_empty() {
@@ -178,6 +181,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
             },
             emit_state,
             has_usage,
+            pending_replay_blob: None,
             pending_events,
         });
     }
@@ -221,6 +225,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
             },
             emit_state,
             has_usage,
+            pending_replay_blob: None,
             pending_events,
         });
     }
@@ -322,7 +327,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
         pending_events.push(ProviderEvent::UsageUpdate(usage));
     }
 
-    let (replay_attachments, replay_payload) = build_replay_attachments(
+    let built_replay = build_replay_attachments(
         ctx,
         acc.response_id.as_deref(),
         &acc.reasoning_buf,
@@ -332,9 +337,16 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
         acc.reasoning_details,
         acc.response_model.as_deref(),
         &tool_calls,
-        replay_store,
     )
     .map_err(|error| BodyParseError { error, emit_state })?;
+    let (replay_attachments, replay_payload, pending_replay_blob) = match built_replay {
+        Some(built) => (
+            vec![built.attachment],
+            Some(built.payload),
+            Some((built.blob_ref, built.bytes)),
+        ),
+        None => (Vec::new(), None, None),
+    };
     for att in &replay_attachments {
         pending_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
     }
@@ -366,6 +378,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
         },
         emit_state,
         has_usage,
+        pending_replay_blob,
         pending_events,
     })
 }
@@ -449,6 +462,14 @@ fn validate_tool_call_batch(
     })
 }
 
+/// Replay attachment with its payload and the bytes to store.
+struct BuiltReplayPayload {
+    attachment: ReplayAttachment,
+    payload: OpenRouterReplayPayload,
+    blob_ref: BlobRef,
+    bytes: Vec<u8>,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "private helper; each argument is a distinct accumulator field moved or borrowed separately"
@@ -463,8 +484,7 @@ fn build_replay_attachments(
     reasoning_details: Vec<Value>,
     response_model: Option<&str>,
     tool_calls: &[ToolCallSpec],
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<(Vec<ReplayAttachment>, Option<OpenRouterReplayPayload>), OpenRouterError> {
+) -> Result<Option<BuiltReplayPayload>, OpenRouterError> {
     let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
     let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
         .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
@@ -494,7 +514,7 @@ fn build_replay_attachments(
         || upstream_provider.is_some();
 
     if !should_emit {
-        return Ok((Vec::new(), None));
+        return Ok(None);
     }
 
     // After a fallback to another model, the reasoning state is kept as metadata and not replayed.
@@ -526,7 +546,7 @@ fn build_replay_attachments(
 
     let bytes =
         serde_json::to_vec(&payload).map_err(|error| OpenRouterError::Json(error.to_string()))?;
-    let payload_ref = store_verified_payload(replay_store, bytes)?;
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
 
     let scope = format!("turn:{}:openrouter_metadata", ctx.turn_id.as_u64());
     let attachment = ReplayAttachment {
@@ -536,11 +556,16 @@ fn build_replay_attachments(
         covered_entries: ctx.covered_entries.clone(),
         base_projection_digest: ctx.base_projection_digest.clone(),
         compatibility_key: ctx.compatibility_key.clone(),
-        payload_ref,
+        payload_ref: blob_ref.clone(),
         replay_mode,
     };
 
-    Ok((vec![attachment], Some(payload)))
+    Ok(Some(BuiltReplayPayload {
+        attachment,
+        payload,
+        blob_ref,
+        bytes,
+    }))
 }
 
 /// Non-normal termination reasons that must never propose or execute tool calls.

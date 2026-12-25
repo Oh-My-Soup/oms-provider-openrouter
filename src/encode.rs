@@ -13,8 +13,8 @@ use oms_contracts::{
 };
 use oms_provider_support::{
     ReplayPayloadStore, extract_host_call_order, full_history_call_ids, join_instructions,
-    media::resolve_and_encode_image_ref, order_tool_results, resolve_request_contributions,
-    scrub_error_label, strip_leading_think_tags, turn_local_position,
+    order_tool_results, resolve_request_contributions, scrub_error_label, strip_leading_think_tags,
+    turn_local_position,
 };
 pub use oms_provider_support::{
     encode_tool_outcome,
@@ -25,7 +25,8 @@ pub use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::{prefix::PrefixDigest, reasoning_replay::StoredReasoning};
+pub use self::images::{OPENROUTER_MAX_REQUEST_IMAGE_BASE64_BYTES, OPENROUTER_MAX_REQUEST_IMAGES};
+use self::{images::RequestImages, prefix::PrefixDigest, reasoning_replay::StoredReasoning};
 use crate::{
     config::OpenRouterConfig,
     error::{MalformedCorrelationKind, OpenRouterError},
@@ -35,6 +36,7 @@ use crate::{
 /// Maximum number of stop sequences accepted by `OpenRouter` Chat Completions.
 pub const MAX_OPENROUTER_STOP_SEQUENCES: usize = 4;
 
+mod images;
 mod prefix;
 mod reasoning_replay;
 
@@ -280,11 +282,12 @@ pub fn encode_openrouter_request_with_options(
         options.refused_reasoning,
         PrefixDigest::new(&tools)?,
     )?;
+    let mut images = RequestImages::resolve(&plan.messages, options.image_resolver)?;
     encode_message_slice(
         &plan.messages,
         &contributions.turn_local,
         config.strip_thinking_history,
-        options.image_resolver,
+        &mut images,
         &mut reasoning,
         &call_id_by_logical,
         &mut wire_messages,
@@ -569,7 +572,7 @@ fn encode_message_slice(
     messages: &[CanonicalMessage],
     turn_local: &[String],
     strip_thinking_history: bool,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
+    images: &mut RequestImages,
     reasoning: &mut StoredReasoning,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     out_messages: &mut Vec<Value>,
@@ -594,7 +597,7 @@ fn encode_message_slice(
                 let mut parts: Vec<EncodedMessagePart> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             parts.push(EncodedMessagePart::Text(text.clone()));
@@ -603,30 +606,10 @@ fn encode_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            if let Some(resolver) = image_resolver {
-                                match resolve_and_encode_image_ref(
-                                    blob_ref, media_type, resolver, None,
-                                ) {
-                                    Ok(encoded_image) => {
-                                        parts.push(EncodedMessagePart::Image(
-                                            encoded_image.to_openai_chat_image_url_block(),
-                                        ));
-                                    }
-                                    Err(
-                                        ImageEncodeError::UnsupportedMediaType { .. }
-                                        | ImageEncodeError::EmptyPayload { .. }
-                                        | ImageEncodeError::PayloadTooLarge { .. }
-                                        | ImageEncodeError::MissingPayload { .. },
-                                    ) => {
-                                        parts.push(EncodedMessagePart::Text(format!(
-                                            "[image_ref: {media_type} {blob_ref}]"
-                                        )));
-                                    }
-                                    Err(
-                                        err @ (ImageEncodeError::NotContentAddressed { .. }
-                                        | ImageEncodeError::DigestMismatch(_)),
-                                    ) => return Err(OpenRouterError::ImageEncode(err)),
-                                }
+                            if let Some(image) = images.take(idx, block_idx) {
+                                parts.push(EncodedMessagePart::Image(
+                                    image.to_openai_chat_image_url_block(),
+                                ));
                             } else {
                                 parts.push(EncodedMessagePart::Text(format!(
                                     "[image_ref: {media_type} {blob_ref}]"
