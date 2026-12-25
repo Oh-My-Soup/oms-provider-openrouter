@@ -2,7 +2,7 @@
 
 use oms_contracts::ProviderEvent;
 use oms_provider_support::{ThinkingCallback, scrub_error_label};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use super::{
@@ -254,26 +254,41 @@ fn accumulate_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
             _ => true,
         };
         if same_type && same_index && compatible_id {
-            for (key, value) in in_obj {
-                if key == frag_key {
-                    if let Some(frag) = value.as_str() {
-                        if let Some(Value::String(existing)) = last_obj.get_mut(frag_key) {
-                            existing.push_str(frag);
-                        } else {
-                            last_obj.insert(frag_key.to_owned(), Value::String(frag.to_owned()));
-                        }
-                    }
-                } else if (!value.is_null() && last_obj.get(key) != Some(value))
-                    || !last_obj.contains_key(key)
-                {
-                    last_obj.insert(key.clone(), value.clone());
-                }
-            }
+            merge_reasoning_fragment(last_obj, in_obj, frag_key);
             return;
         }
     }
 
     details.push(incoming.clone());
+}
+
+/// Append the fragment in `incoming` to `entry`, and take over its other fields.
+fn merge_reasoning_fragment(
+    entry: &mut Map<String, Value>,
+    incoming: &Map<String, Value>,
+    fragment_field: &str,
+) {
+    for (key, value) in incoming {
+        if key != fragment_field {
+            if (!value.is_null() && entry.get(key) != Some(value)) || !entry.contains_key(key) {
+                entry.insert(key.clone(), value.clone());
+            }
+            continue;
+        }
+
+        let Some(fragment) = value.as_str() else {
+            continue;
+        };
+
+        if let Some(Value::String(existing)) = entry.get_mut(fragment_field) {
+            existing.push_str(fragment);
+        } else {
+            entry.insert(
+                fragment_field.to_owned(),
+                Value::String(fragment.to_owned()),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
