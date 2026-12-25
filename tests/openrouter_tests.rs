@@ -751,6 +751,7 @@ async fn mid_stream_http_200_sse_error_402_mapped_to_typed_provider_error() {
         OpenRouterError::ProviderError {
             code: Some("402".to_owned()),
             message: "Insufficient credits".to_owned(),
+            context_overflow: false,
         }
     );
 
@@ -1553,7 +1554,7 @@ async fn in_band_errors_are_scrubbed_and_bounded() {
     ] {
         let (result, _events) = parse_frames(&[frame]).await;
         match result.expect_err("an in-band error must fail the turn") {
-            OpenRouterError::ProviderError { code, message } => {
+            OpenRouterError::ProviderError { code, message, .. } => {
                 assert_scrubbed(&message);
                 assert!(message.len() <= 515);
                 assert!(code.is_none_or(|code| code == "Bearer [REDACTED]"));
@@ -1565,7 +1566,7 @@ async fn in_band_errors_are_scrubbed_and_bounded() {
     let long = json!({"error": {"code": "c".repeat(9_000), "message": "m ".repeat(9_000)}});
     let (result, _events) = parse_frames(&[long]).await;
     match result.expect_err("an in-band error must fail the turn") {
-        OpenRouterError::ProviderError { code, message } => {
+        OpenRouterError::ProviderError { code, message, .. } => {
             assert!(code.expect("code").len() <= 131);
             assert!(message.len() <= 515);
         }

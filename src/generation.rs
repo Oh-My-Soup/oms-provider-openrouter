@@ -143,7 +143,13 @@ pub fn parse_generation_stats_body(
     if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) =
             ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter generation query error");
-        return Err(OpenRouterError::ProviderError { code, message });
+        let context_overflow =
+            crate::error::is_openrouter_context_overflow(None, code.as_deref(), &message);
+        return Err(OpenRouterError::ProviderError {
+            code,
+            message,
+            context_overflow,
+        });
     }
 
     let data = payload.get("data").unwrap_or(&payload);
@@ -223,10 +229,18 @@ pub async fn fetch_generation_stats(
 
     if !(200..300).contains(&http_resp.status) {
         let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
+        let context_overflow = crate::error::is_openrouter_context_overflow(
+            Some(http_resp.status),
+            provider_code.as_deref(),
+            &body_excerpt,
+        );
         return Err(OpenRouterError::HttpStatus {
             status: http_resp.status,
             provider_code,
             body_excerpt,
+            retryable: false,
+            retry_after: None,
+            context_overflow,
         });
     }
 

@@ -2,11 +2,12 @@
 //! - Shared pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`)
 //!   with `Retry-After` / `retry-after-ms` and `ScopedHttpCredentialBroker` + `RedirectPolicy::DenyAll`
 //! - Non-retry invariant once any assistant output delta is emitted (`R9`, `R13`)
-//! - Safe benign empty-completion retry via `evaluate_empty_completion_retry`
-//! - Immediate `RequestAcknowledged` delivery on first data chunk (surviving pre-delta failures)
+//! - Safe benign empty-completion retry via `is_benign_empty_completion` (folding discarded
+//!   empty-reply usage and cost into the final turn outcome)
+//! - Immediate single-emit `RequestAcknowledged` delivery via `TurnAckTracker` across retries and
+//!   `reasoning_details`-stripped fallbacks, with a shared turn-wide retry budget
 //! - Real multimodal `ImageRef` OpenAI-compatible `image_url` data URI encoding, placeholder
-//!   fallback when no resolver is configured, and fail-closed validation (invalid MIME, oversized,
-//!   empty, missing, tampered digest)
+//!   fallback for unavailable/unsupported images, and fail-closed digest integrity checks
 //! - `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) via
 //!   `Provider::stream_turn_with_options`
 
@@ -739,6 +740,7 @@ async fn mid_stream_transient_error_after_emitted_delta_is_never_retried() {
         OpenRouterError::ProviderError {
             code: Some("503".to_owned()),
             message: "Upstream overloaded mid-stream".to_owned(),
+            context_overflow: false,
         }
     );
 
@@ -844,7 +846,7 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
         write_chunked_sse(
             &mut stream,
             &[
-                b"data: {\"id\":\"gen-empty\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":0}}\n\n",
+                b"data: {\"id\":\"gen-empty\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":0,\"cost\":0.002}}\n\n",
                 b"data: [DONE]\n\n",
             ],
         )
@@ -856,7 +858,7 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
         write_chunked_sse(
             &mut stream,
             &[
-                b"data: {\"id\":\"gen-answer\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Actual response\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n",
+                b"data: {\"id\":\"gen-answer\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Actual response\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"cost\":0.005}}\n\n",
                 b"data: [DONE]\n\n",
             ],
         )
@@ -889,21 +891,36 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
     );
 
     let (tx, rx) = mpsc::channel(32);
-    let turn = provider
-        .stream_turn_typed(plan, tx)
+    let outcome = provider
+        .stream_turn_detailed(plan, tx)
         .await
         .expect("empty completion retries and succeeds");
+    let turn = outcome.turn;
 
     server_task.await.expect("server join");
 
     let events = drain_events(rx).await;
     assert_eq!(turn.response_id.as_deref(), Some("gen-answer"));
+    assert_eq!(turn.usage.input_tokens, 24);
+    assert_eq!(turn.usage.output_tokens, 3);
+    assert!(
+        outcome
+            .inline_cost_usd
+            .is_some_and(|cost| (cost - 0.007).abs() < 1e-9),
+        "discarded empty reply cost should fold into final inline_cost_usd: {:?}",
+        outcome.inline_cost_usd
+    );
     assert_eq!(
         turn.assistant_content,
         vec![ContentBlock::Text {
             text: "Actual response".to_owned(),
         }]
     );
+    // UsageUpdate emitted downstream also reflects cumulative billed tokens.
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::UsageUpdate(usage) if usage.input_tokens == 24 && usage.output_tokens == 3
+    )));
     // First attempt emits RequestAcknowledged immediately; retry suppresses duplicate ack.
     let ack_ids: Vec<Option<String>> = events
         .iter()
@@ -1240,7 +1257,7 @@ async fn multimodal_image_ref_encodes_native_openai_image_url_data_uri_over_http
 }
 
 #[test]
-fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payloads() {
+fn multimodal_image_ref_degrades_unavailable_and_rejects_tampered_payloads() {
     let config = OpenRouterConfig::new(
         "openai/gpt-4o",
         ProviderAccountAffinity::new("acct-vision-err").expect("acct"),
@@ -1251,6 +1268,7 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
     let oversized_ref = BlobRef::new("blob:huge").expect("ref");
     let empty_ref = BlobRef::new("blob:empty").expect("ref");
     let missing_ref = BlobRef::new("blob:missing").expect("ref");
+    let unhashed_ref = BlobRef::new("blob:unhashed-legacy").expect("ref");
     let tampered_ref = BlobRef::new(format!(
         "blob:sha256:{}",
         ContentDigest::sha256_of(b"expected-bytes").as_hex()
@@ -1264,12 +1282,19 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
         vec![0x42u8; MAX_INLINE_IMAGE_BYTES + 1],
     );
     resolver.insert(empty_ref.clone(), Vec::new());
+    resolver.insert(unhashed_ref.clone(), b"valid-png".to_vec());
     resolver.insert(tampered_ref.clone(), b"tampered-bytes".to_vec());
 
     let with_resolver = EncodeOptions::new(1).with_image_resolver(&resolver);
 
-    // 1. Disallowed MIME (`image/svg+xml` and header-injected MIME) rejected fail-closed.
-    for bad_mime in ["image/svg+xml", "text/html", "image/png\r\nX-Injected: 1"] {
+    // 1. Disallowed/legacy MIME (`image/svg+xml`, `application/octet-stream`, header-injected)
+    //    degrades cleanly to `[image_ref: ...]` placeholder text.
+    for bad_mime in [
+        "image/svg+xml",
+        "text/html",
+        "application/octet-stream",
+        "image/png\r\nX-Injected: 1",
+    ] {
         let plan = make_plan(
             "openai/gpt-4o",
             vec![user_message(
@@ -1280,59 +1305,39 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
                 }],
             )],
         );
-        let err = encode_openrouter_request_with_options(&config, &plan, &with_resolver)
-            .expect_err("disallowed MIME must fail closed");
-        assert!(
-            matches!(
-                err,
-                OpenRouterError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-            ),
-            "expected UnsupportedMediaType for {bad_mime:?}, got {err:?}"
+        let encoded = encode_openrouter_request_with_options(&config, &plan, &with_resolver)
+            .expect("disallowed MIME must degrade to placeholder text");
+        assert_eq!(
+            encoded.body["messages"][0]["content"],
+            format!("[image_ref: {bad_mime} {svg_ref}]")
         );
     }
 
-    // 2. Oversized payload (> 20 MiB) rejected fail-closed.
-    let oversized_plan = make_plan(
-        "openai/gpt-4o",
-        vec![user_message(
-            1,
-            vec![ContentBlock::ImageRef {
-                blob_ref: oversized_ref,
-                media_type: "image/png".to_owned(),
-            }],
-        )],
-    );
-    let oversized_err =
-        encode_openrouter_request_with_options(&config, &oversized_plan, &with_resolver)
-            .expect_err("oversized image must fail closed");
-    assert!(matches!(
-        oversized_err,
-        OpenRouterError::ImageEncode(ImageEncodeError::PayloadTooLarge {
-            byte_len,
-            max_bytes: MAX_INLINE_IMAGE_BYTES,
-        }) if byte_len == MAX_INLINE_IMAGE_BYTES + 1
-    ));
+    // 2. Oversized (> 20 MiB), empty, and missing payloads degrade to placeholder text.
+    for (blob_ref, mime) in [
+        (oversized_ref, "image/png"),
+        (empty_ref, "image/webp"),
+        (missing_ref.clone(), "image/png"),
+    ] {
+        let plan = make_plan(
+            "openai/gpt-4o",
+            vec![user_message(
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: blob_ref.clone(),
+                    media_type: mime.to_owned(),
+                }],
+            )],
+        );
+        let encoded = encode_openrouter_request_with_options(&config, &plan, &with_resolver)
+            .expect("unavailable image must degrade to placeholder text");
+        assert_eq!(
+            encoded.body["messages"][0]["content"],
+            format!("[image_ref: {mime} {blob_ref}]")
+        );
+    }
 
-    // 3. Empty payload rejected fail-closed.
-    let empty_plan = make_plan(
-        "openai/gpt-4o",
-        vec![user_message(
-            1,
-            vec![ContentBlock::ImageRef {
-                blob_ref: empty_ref,
-                media_type: "image/webp".to_owned(),
-            }],
-        )],
-    );
-    assert!(matches!(
-        encode_openrouter_request_with_options(&config, &empty_plan, &with_resolver),
-        Err(OpenRouterError::ImageEncode(
-            ImageEncodeError::EmptyPayload { .. }
-        ))
-    ));
-
-    // 4. Missing payload fails closed when a resolver is configured, while omitting the resolver
-    //    preserves placeholder text for backwards compatibility across merge order (GV-63).
+    // Omitting the resolver also preserves placeholder text (GV-63).
     let missing_plan = make_plan(
         "openai/gpt-4o",
         vec![user_message(
@@ -1343,12 +1348,6 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
             }],
         )],
     );
-    assert!(matches!(
-        encode_openrouter_request_with_options(&config, &missing_plan, &with_resolver),
-        Err(OpenRouterError::ImageEncode(
-            ImageEncodeError::MissingPayload { .. }
-        ))
-    ));
     let fallback_encoded =
         encode_openrouter_request_with_options(&config, &missing_plan, &EncodeOptions::new(1))
             .expect("missing resolver keeps placeholder text");
@@ -1357,7 +1356,24 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
         format!("[image_ref: image/png {missing_ref}]")
     );
 
-    // 5. Tampered content-addressed SHA-256 image rejected fail-closed.
+    // 3. Non-content-addressed ref and tampered SHA-256 payload remain fail-closed.
+    let unhashed_plan = make_plan(
+        "openai/gpt-4o",
+        vec![user_message(
+            1,
+            vec![ContentBlock::ImageRef {
+                blob_ref: unhashed_ref,
+                media_type: "image/png".to_owned(),
+            }],
+        )],
+    );
+    assert!(matches!(
+        encode_openrouter_request_with_options(&config, &unhashed_plan, &with_resolver),
+        Err(OpenRouterError::ImageEncode(
+            ImageEncodeError::NotContentAddressed { .. }
+        ))
+    ));
+
     let tampered_plan = make_plan(
         "openai/gpt-4o",
         vec![user_message(
@@ -1601,8 +1617,273 @@ fn openrouter_rejects_more_than_four_stop_sequences() {
         &EncodeOptions::new(1).with_request_options(&opts),
     )
     .expect_err("OpenRouter accepts at most 4 stop sequences");
-    assert!(matches!(err, OpenRouterError::InvalidConfig(_)));
+    assert_eq!(
+        err,
+        OpenRouterError::TooManyStopSequences {
+            provided: 5,
+            max: 4,
+        }
+    );
     assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn http_and_stream_errors_convert_to_structured_sdk_provider_rejected() {
+    let plan = make_plan(
+        "openai/gpt-4o",
+        vec![user_message(
+            1,
+            vec![ContentBlock::Text {
+                text: "Check ProviderRejected conversion".to_owned(),
+            }],
+        )],
+    );
+
+    // 1. HTTP 429 with Retry-After -> ProviderRejected { status: 429, retryable: true, retry_after }.
+    let broker_429 = Arc::new(HeaderAwareScriptedBroker::default());
+    broker_429.push_response(
+        429,
+        &[("retry-after", "9")],
+        &[b"{\"error\":{\"code\":429,\"message\":\"Rate limited\"}}"],
+    );
+    let prov_429 = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-pr-429").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker_429) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx1, _rx1) = mpsc::channel(4);
+    let err1 = ModelProvider::stream_turn(&prov_429, plan.clone(), tx1)
+        .await
+        .expect_err("429 must convert to ProviderRejected");
+    assert!(matches!(
+        err1,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_secs(9)
+    ));
+
+    // 2. HTTP 400 with opaque message + metadata.error_type == "context_length_exceeded"
+    //    -> ProviderRejected { status: 400, context_overflow: true }.
+    let broker_400 = Arc::new(HeaderAwareScriptedBroker::default());
+    broker_400.push_response(
+        400,
+        &[],
+        &[
+            b"{\"error\":{\"code\":400,\"message\":\"Provider returned error\",\"metadata\":{\"error_type\":\"context_length_exceeded\"}}}",
+        ],
+    );
+    let prov_400 = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-pr-400").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker_400) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx2, _rx2) = mpsc::channel(4);
+    let err2 = ModelProvider::stream_turn(&prov_400, plan.clone(), tx2)
+        .await
+        .expect_err("400 overflow must convert to ProviderRejected");
+    assert!(matches!(
+        err2,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+
+    // 3. HTTP 200 in-stream transient error (503) -> ProviderRejected { status: 503, retryable: true }.
+    let broker_sse = Arc::new(HeaderAwareScriptedBroker::default());
+    broker_sse.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[b"data: {\"error\":{\"code\":503,\"message\":\"Upstream temporarily unavailable\"}}\n\n"],
+    );
+    let prov_sse = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-pr-sse").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker_sse) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx3, _rx3) = mpsc::channel(4);
+    let err3 = ModelProvider::stream_turn(&prov_sse, plan.clone(), tx3)
+        .await
+        .expect_err("in-stream 503 must convert to ProviderRejected");
+    assert!(matches!(
+        err3,
+        SdkError::ProviderRejected {
+            status: 503,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 4. HTTP 200 in-stream metadata.error_type == "context_length_exceeded" with generic message
+    //    -> ProviderRejected { status: 400, retryable: false, context_overflow: true }.
+    let broker_sse_overflow = Arc::new(HeaderAwareScriptedBroker::default());
+    broker_sse_overflow.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"error\":{\"code\":400,\"message\":\"Provider returned error\",\"metadata\":{\"error_type\":\"context_length_exceeded\"}}}\n\n",
+        ],
+    );
+    let prov_sse_overflow = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-pr-sse-overflow").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker_sse_overflow) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx4, _rx4) = mpsc::channel(4);
+    let err4 = ModelProvider::stream_turn(&prov_sse_overflow, plan, tx4)
+        .await
+        .expect_err("in-stream metadata context_length_exceeded must convert to ProviderRejected");
+    assert!(matches!(
+        err4,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+}
+
+#[derive(Default)]
+struct TransportScriptedBroker {
+    outcomes: Mutex<VecDeque<Result<HttpBrokerStreamResponse, SdkError>>>,
+    attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for TransportScriptedBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("streaming expected".to_owned()))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        _req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.outcomes
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .expect("queued outcome")
+    }
+}
+
+#[tokio::test]
+async fn connection_lost_retries_and_recovers_while_timed_out_fails_immediately() {
+    let plan = make_plan(
+        "openai/gpt-4o",
+        vec![user_message(
+            1,
+            vec![ContentBlock::Text {
+                text: "Verify ConnectionLost vs TimedOut".to_owned(),
+            }],
+        )],
+    );
+
+    // 1. Pre-delta ConnectionLost retries once and succeeds.
+    let (chunk_tx, chunk_rx) = mpsc::channel(4);
+    chunk_tx
+        .try_send(Ok(
+            b"data: {\"id\":\"gen-conn-ok\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_vec(),
+        ))
+        .expect("send chunk");
+    drop(chunk_tx);
+
+    let conn_broker = Arc::new(TransportScriptedBroker::default());
+    conn_broker
+        .outcomes
+        .lock()
+        .expect("lock")
+        .push_back(Err(SdkError::connection_lost("peer reset before headers")));
+    conn_broker
+        .outcomes
+        .lock()
+        .expect("lock")
+        .push_back(Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            final_url: "https://openrouter.ai/api/v1/chat/completions".to_owned(),
+            redirect_count: 0,
+            chunks: chunk_rx,
+        }));
+
+    let conn_provider = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-conn-retry").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(fast_retry_policy(3, 0)),
+        Arc::clone(&conn_broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx1, _rx1) = mpsc::channel(16);
+    let turn = conn_provider
+        .stream_turn_typed(plan.clone(), tx1)
+        .await
+        .expect("pre-delta ConnectionLost must retry and recover");
+    assert_eq!(conn_broker.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(turn.response_id.as_deref(), Some("gen-conn-ok"));
+
+    // 2. TimedOut fails immediately after 1 attempt without retrying.
+    let timeout_broker = Arc::new(TransportScriptedBroker::default());
+    timeout_broker
+        .outcomes
+        .lock()
+        .expect("lock")
+        .push_back(Err(SdkError::TimedOut("120s timeout".to_owned())));
+    let timeout_provider = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-timeout").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(fast_retry_policy(4, 0)),
+        Arc::clone(&timeout_broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx2, _rx2) = mpsc::channel(8);
+    let err = timeout_provider
+        .stream_turn_typed(plan, tx2)
+        .await
+        .expect_err("TimedOut must fail without retrying");
+    assert_eq!(timeout_broker.attempts.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        err,
+        OpenRouterError::Broker(SdkError::TimedOut(_))
+    ));
 }
 
 #[test]

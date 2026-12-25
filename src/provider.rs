@@ -6,21 +6,23 @@ use std::{
     collections::HashSet,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     BlobRef, ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId,
     ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope,
-    ProviderRequestPlan, ProviderTurnResult,
+    ProviderRequestPlan, ProviderTurnResult, TokenUsage,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ReplayPayloadStore, ResponseBody, RetryableHttpOutcome, classify_http_response,
-    classify_retryable_status, estimate_plan_tokens, execute_pre_delta_with_retry,
-    is_benign_empty_completion, is_retryable_sdk_error, sleep_or_receiver_closed,
+    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, PreDeltaRetryHooks,
+    ProjectionOutline, ReplayPayloadStore, ResponseBody, RetryAttemptEvent, RetryKind, RetryPolicy,
+    RetryableHttpOutcome, TurnAckTracker, classify_http_response, estimate_plan_tokens,
+    execute_pre_delta_with_retry_hooks, is_benign_empty_completion, is_retryable_sdk_error,
+    sleep_or_receiver_closed,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -34,7 +36,9 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedOpenRouterRequest,
         encode_openrouter_request_with_options,
     },
-    error::{ERROR_FORMAT, OpenRouterError},
+    error::{
+        ERROR_FORMAT, OpenRouterError, is_openrouter_context_overflow, is_retryable_provider_error,
+    },
     generation::{OpenRouterGenerationStats, fetch_generation_stats},
     parse::{
         OpenRouterFrameParser, OpenRouterTurnOutcome, ParseContext, PendingTurnOutcome,
@@ -106,6 +110,11 @@ impl OpenRouterProvider {
 
     /// Supply an optional [`ImagePayloadResolver`] for multimodal [`oms_contracts::ContentBlock::ImageRef`]
     /// wire encoding.
+    ///
+    /// Text-only `OpenRouter` endpoints return HTTP 404 (`"No endpoints found that support image input"`)
+    /// when `image_url` blocks are sent. Callers (such as `oms-next`) should attach a resolver
+    /// only when the selected model advertises vision input support (`supports_vision`), leaving
+    /// text-only models without a resolver so historical images stay as `[image_ref: ...]` text.
     pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
         self.image_resolver = Some(resolver);
         self
@@ -238,11 +247,13 @@ impl OpenRouterProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
         options.validate()?;
+        let ack_tracker = TurnAckTracker::new();
+        let retry_state = Mutex::new(TurnRetryState::default());
         let mut refused = self.refused_reasoning().clone();
         let encoded = self.encode(&plan, &refused, &options)?;
         let has_reasoning = !encoded.sent_reasoning.is_empty();
         let failure = match self
-            .execute_encoded_with_retry(&plan, &encoded, &event_tx)
+            .execute_encoded_with_retry(&plan, &encoded, &event_tx, &ack_tracker, &retry_state)
             .await
         {
             Ok(outcome) => return Ok(outcome),
@@ -260,7 +271,7 @@ impl OpenRouterProvider {
         refused.extend(stored_payloads);
         let encoded = self.encode(&plan, &refused, &options)?;
         let outcome = self
-            .execute_encoded_with_retry(&plan, &encoded, &event_tx)
+            .execute_encoded_with_retry(&plan, &encoded, &event_tx, &ack_tracker, &retry_state)
             .await
             .map_err(|failure| failure.error)?;
         // Without the reasoning it worked, so later requests leave it out from the start.
@@ -297,21 +308,34 @@ impl OpenRouterProvider {
     }
 
     /// Execute an encoded request with bounded pre-delta transient HTTP and empty-completion
-    /// retries (`R9`, `R13`).
+    /// retries (`R9`, `R13`), sharing retry budget and discarded-empty accounting across fallback.
     async fn execute_encoded_with_retry(
         &self,
         plan: &ProviderRequestPlan,
         encoded: &EncodedOpenRouterRequest,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: &TurnAckTracker,
+        retry_state: &Mutex<TurnRetryState>,
     ) -> Result<OpenRouterTurnOutcome, FailedAttempt> {
         let cancel = CancelSignal::never();
-        let ack_sent = AtomicBool::new(false);
-        let pending = execute_pre_delta_with_retry(
-            &self.config.retry_policy,
-            &cancel,
-            self.clock.as_ref(),
-            |delay| sleep_or_receiver_closed(delay, event_tx.clone()),
-            |_attempt_num| self.attempt_once(plan, encoded, event_tx, &ack_sent),
+        let policy = lock_retry_state(retry_state).remaining_policy(self.config.retry_policy);
+        let clock = self.clock.as_ref();
+        let mut pending = execute_pre_delta_with_retry_hooks(
+            PreDeltaRetryHooks {
+                policy,
+                cancel: &cancel,
+                clock,
+                sleep: |delay| sleep_or_receiver_closed(delay, event_tx.clone()),
+                next_jitter: |retry_index| {
+                    deterministic_jitter_unit(clock.now_unix_ms(), retry_index)
+                },
+                on_retry: |event: RetryAttemptEvent| {
+                    lock_retry_state(retry_state).record_retry(event.kind, event.delay);
+                },
+            },
+            |_attempt_num| {
+                self.attempt_once(plan, encoded, event_tx, ack_tracker.clone(), retry_state)
+            },
         )
         .await
         .map_err(|retry_err| match retry_err {
@@ -320,6 +344,16 @@ impl OpenRouterProvider {
             )),
             PreDeltaRetryError::Attempt(failed) => failed,
         })?;
+
+        let (discarded_usage, had_discarded_usage, discarded_cost_usd) = {
+            let state = lock_retry_state(retry_state);
+            (
+                state.discarded_usage,
+                state.had_discarded_usage,
+                state.discarded_cost_usd,
+            )
+        };
+        pending.add_discarded_accounting(discarded_usage, had_discarded_usage, discarded_cost_usd);
 
         pending
             .commit(event_tx)
@@ -336,8 +370,10 @@ impl OpenRouterProvider {
         plan: &ProviderRequestPlan,
         encoded: &EncodedOpenRouterRequest,
         event_tx: &mpsc::Sender<ProviderEvent>,
-        ack_sent: &AtomicBool,
+        ack_tracker: TurnAckTracker,
+        retry_state: &Mutex<TurnRetryState>,
     ) -> PreDeltaAttemptOutcome<PendingTurnOutcome, FailedAttempt> {
+        lock_retry_state(retry_state).pending_empty_accounting = None;
         if event_tx.is_closed() {
             return PreDeltaAttemptOutcome::FatalError(FailedAttempt::before_events(
                 OpenRouterError::StreamReceiverClosed,
@@ -366,21 +402,42 @@ impl OpenRouterProvider {
                 classify_http_response(status, &response.headers, self.clock.now_unix_ms());
             let body = ResponseBody::new(response).read_error_body().await;
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&body);
-            let failed = FailedAttempt::before_events(OpenRouterError::HttpStatus {
-                status,
-                provider_code,
-                body_excerpt,
-            });
+            let context_overflow = is_openrouter_context_overflow(
+                Some(status),
+                provider_code.as_deref(),
+                &body_excerpt,
+            );
             return match classification {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
-                    PreDeltaAttemptOutcome::RetryableError {
-                        error: failed,
-                        emitted_any_delta: false,
+                    let failed = FailedAttempt::before_events(OpenRouterError::HttpStatus {
+                        status,
+                        provider_code,
+                        body_excerpt,
+                        retryable: !context_overflow,
                         retry_after,
+                        context_overflow,
+                    });
+                    if context_overflow {
+                        PreDeltaAttemptOutcome::FatalError(failed)
+                    } else {
+                        PreDeltaAttemptOutcome::RetryableError {
+                            error: failed,
+                            emitted_any_delta: false,
+                            retry_after,
+                        }
                     }
                 }
                 RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
-                    PreDeltaAttemptOutcome::FatalError(failed)
+                    PreDeltaAttemptOutcome::FatalError(FailedAttempt::before_events(
+                        OpenRouterError::HttpStatus {
+                            status,
+                            provider_code,
+                            body_excerpt,
+                            retryable: false,
+                            retry_after: None,
+                            context_overflow,
+                        },
+                    ))
                 }
             };
         }
@@ -398,7 +455,6 @@ impl OpenRouterProvider {
         };
         let thinking_callback = self.thinking_callback.as_ref();
         let replay_store = self.replay_store.as_deref();
-        let ack_suppressed = ack_sent.load(Ordering::Acquire);
 
         let is_sse = match response.is_sse().await {
             Ok(is_sse) => is_sse,
@@ -427,22 +483,12 @@ impl OpenRouterProvider {
                 event_tx,
                 thinking_callback,
                 replay_store,
-                ack_suppressed,
+                ack_tracker,
             )
             .await
             {
-                Ok(pending) => {
-                    if pending.emit_state.is_acknowledged() {
-                        ack_sent.store(true, Ordering::Release);
-                    }
-                    classify_completed_attempt(pending)
-                }
-                Err(failure) => {
-                    if failure.emit_state.is_acknowledged() {
-                        ack_sent.store(true, Ordering::Release);
-                    }
-                    classify_stream_error(failure.error, failure.emit_state)
-                }
+                Ok(pending) => classify_completed_attempt(pending, retry_state),
+                Err(failure) => classify_stream_error(failure.error, failure.emit_state),
             };
         }
 
@@ -452,7 +498,7 @@ impl OpenRouterProvider {
             event_tx,
             thinking_callback,
             replay_store,
-            ack_suppressed,
+            ack_tracker,
         );
         let mut frames = response.into_frames();
         loop {
@@ -461,9 +507,6 @@ impl OpenRouterProvider {
                 Ok(None) => Ok(true),
                 Err(error) => Err(error.into()),
             };
-            if parser.emit_state().is_acknowledged() {
-                ack_sent.store(true, Ordering::Release);
-            }
             match is_done {
                 Ok(false) => {}
                 Ok(true) => break,
@@ -473,21 +516,11 @@ impl OpenRouterProvider {
             }
         }
         match parser.finish_uncommitted(frames.comments_seen()).await {
-            Ok(pending) => {
-                if pending.emit_state.is_acknowledged() {
-                    ack_sent.store(true, Ordering::Release);
-                }
-                classify_completed_attempt(pending)
-            }
-            Err(failure) => {
-                if failure.emit_state.is_acknowledged() {
-                    ack_sent.store(true, Ordering::Release);
-                }
-                PreDeltaAttemptOutcome::FatalError(FailedAttempt {
-                    error: failure.error,
-                    emit_state: failure.emit_state,
-                })
-            }
+            Ok(pending) => classify_completed_attempt(pending, retry_state),
+            Err(failure) => PreDeltaAttemptOutcome::FatalError(FailedAttempt {
+                error: failure.error,
+                emit_state: failure.emit_state,
+            }),
         }
     }
 
@@ -550,11 +583,97 @@ impl Provider for OpenRouterProvider {
     }
 }
 
+/// Shared retry budget and discarded-empty accounting across both the primary attempt and a
+/// `reasoning_details`-stripped fallback within one turn.
+#[derive(Debug, Default)]
+struct TurnRetryState {
+    transient_retries_used: u32,
+    empty_retries_used: u32,
+    cumulative_wait: Duration,
+    pending_empty_accounting: Option<(bool, TokenUsage, Option<f64>)>,
+    discarded_usage: TokenUsage,
+    had_discarded_usage: bool,
+    discarded_cost_usd: Option<f64>,
+}
+
+impl TurnRetryState {
+    fn remaining_policy(&self, base: RetryPolicy) -> RetryPolicy {
+        RetryPolicy::new(
+            base.max_attempts()
+                .saturating_sub(self.transient_retries_used),
+            base.base_delay(),
+            base.max_delay(),
+            base.max_total_wait().saturating_sub(self.cumulative_wait),
+            base.empty_completion_retries()
+                .saturating_sub(self.empty_retries_used),
+        )
+    }
+
+    fn record_retry(&mut self, kind: RetryKind, delay: Duration) {
+        self.cumulative_wait = self.cumulative_wait.saturating_add(delay);
+        match kind {
+            RetryKind::TransientError => {
+                self.transient_retries_used = self.transient_retries_used.saturating_add(1);
+            }
+            RetryKind::EmptyCompletion => {
+                self.empty_retries_used = self.empty_retries_used.saturating_add(1);
+                if let Some((has_usage, usage, cost)) = self.pending_empty_accounting.take() {
+                    if has_usage {
+                        self.had_discarded_usage = true;
+                        self.discarded_usage.input_tokens = self
+                            .discarded_usage
+                            .input_tokens
+                            .saturating_add(usage.input_tokens);
+                        self.discarded_usage.output_tokens = self
+                            .discarded_usage
+                            .output_tokens
+                            .saturating_add(usage.output_tokens);
+                        self.discarded_usage.cached_input_tokens = self
+                            .discarded_usage
+                            .cached_input_tokens
+                            .saturating_add(usage.cached_input_tokens);
+                        self.discarded_usage.reasoning_tokens = self
+                            .discarded_usage
+                            .reasoning_tokens
+                            .saturating_add(usage.reasoning_tokens);
+                    }
+                    if let Some(extra_cost) = cost.filter(|val| val.is_finite()) {
+                        self.discarded_cost_usd = Some(match self.discarded_cost_usd {
+                            Some(existing) if existing.is_finite() => existing + extra_cost,
+                            _ => extra_cost,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lock_retry_state(state: &Mutex<TurnRetryState>) -> MutexGuard<'_, TurnRetryState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn deterministic_jitter_unit(now_unix_ms: u64, retry_index: u32) -> f64 {
+    let seed = now_unix_ms.wrapping_add(u64::from(retry_index).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut mixed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^= mixed >> 31;
+    let hi32 = u32::try_from(mixed >> 32).unwrap_or(0);
+    f64::from(hi32) / f64::from(u32::MAX)
+}
+
 fn classify_completed_attempt(
     pending: PendingTurnOutcome,
+    retry_state: &Mutex<TurnRetryState>,
 ) -> PreDeltaAttemptOutcome<PendingTurnOutcome, FailedAttempt> {
     let emitted_any_delta = pending.emit_state.emitted_any_delta();
     if is_benign_empty_completion(&pending.outcome.turn, emitted_any_delta) {
+        lock_retry_state(retry_state).pending_empty_accounting = Some((
+            pending.has_usage,
+            pending.outcome.turn.usage,
+            pending.outcome.inline_cost_usd,
+        ));
         PreDeltaAttemptOutcome::EmptyCompletion {
             emitted_any_delta,
             result: pending,
@@ -576,15 +695,18 @@ fn classify_stream_error(
             };
             (is_retryable_sdk_error(sdk_err), retry_after)
         }
-        OpenRouterError::ProviderError { code, .. } => (
-            code.as_deref()
-                .and_then(|raw| raw.trim().parse::<u16>().ok())
-                .is_some_and(|status| classify_retryable_status(status).is_retryable()),
+        OpenRouterError::ProviderError {
+            code,
+            context_overflow,
+            ..
+        } => (
+            is_retryable_provider_error(code.as_deref(), *context_overflow),
             None,
         ),
         OpenRouterError::MalformedNativeCorrelation { .. }
         | OpenRouterError::IdOverflow(_)
         | OpenRouterError::InvalidConfig(_)
+        | OpenRouterError::TooManyStopSequences { .. }
         | OpenRouterError::InvalidGenerationId(_)
         | OpenRouterError::HttpStatus { .. }
         | OpenRouterError::MalformedResponse(_)
@@ -628,9 +750,21 @@ impl FailedAttempt {
     fn can_be_refused_reasoning(&self) -> bool {
         !self.emit_state.is_acknowledged()
             && match &self.error {
-                OpenRouterError::HttpStatus { status, .. } => matches!(status, 400 | 404),
-                OpenRouterError::ProviderError { code, .. } => {
-                    matches!(code.as_deref(), Some("400" | "404"))
+                OpenRouterError::HttpStatus {
+                    status,
+                    context_overflow,
+                    ..
+                } => !context_overflow && matches!(status, 400 | 404),
+                OpenRouterError::ProviderError {
+                    code,
+                    context_overflow,
+                    ..
+                } => {
+                    !context_overflow
+                        && matches!(
+                            code.as_deref(),
+                            Some("400" | "404" | "invalid_request_error" | "bad_request")
+                        )
                 }
                 _ => false,
             }

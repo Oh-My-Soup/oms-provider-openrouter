@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, ModuleId, PROVIDER_ATTACHMENT_VERSION,
     ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
-    ReplayMode, ToolCallSpec,
+    ReplayMode, TokenUsage, ToolCallSpec,
 };
 use oms_provider_support::{
     ReplayPayloadStore, ThinkingCallback,
@@ -34,10 +34,68 @@ use crate::{
 pub(crate) struct PendingTurnOutcome {
     pub(crate) outcome: OpenRouterTurnOutcome,
     pub(crate) emit_state: StreamEmitState,
+    pub(crate) has_usage: bool,
     pending_events: Vec<ProviderEvent>,
 }
 
 impl PendingTurnOutcome {
+    /// Fold token usage and inline USD cost from earlier discarded benign empty replies into this
+    /// final outcome and its buffered terminal events before committing downstream.
+    pub(crate) fn add_discarded_accounting(
+        &mut self,
+        discarded_usage: TokenUsage,
+        had_discarded_usage: bool,
+        discarded_cost_usd: Option<f64>,
+    ) {
+        if had_discarded_usage {
+            let usage = &mut self.outcome.turn.usage;
+            usage.input_tokens = usage
+                .input_tokens
+                .saturating_add(discarded_usage.input_tokens);
+            usage.output_tokens = usage
+                .output_tokens
+                .saturating_add(discarded_usage.output_tokens);
+            usage.cached_input_tokens = usage
+                .cached_input_tokens
+                .saturating_add(discarded_usage.cached_input_tokens);
+            usage.reasoning_tokens = usage
+                .reasoning_tokens
+                .saturating_add(discarded_usage.reasoning_tokens);
+            self.has_usage = true;
+
+            let updated_usage = self.outcome.turn.usage;
+            let mut updated_usage_event = false;
+            for event in &mut self.pending_events {
+                match event {
+                    ProviderEvent::UsageUpdate(existing) => {
+                        *existing = updated_usage;
+                        updated_usage_event = true;
+                    }
+                    ProviderEvent::Completed(turn) => {
+                        turn.usage = updated_usage;
+                    }
+                    _ => {}
+                }
+            }
+            if !updated_usage_event {
+                let insert_pos = self
+                    .pending_events
+                    .iter()
+                    .position(|event| matches!(event, ProviderEvent::Completed(_)))
+                    .unwrap_or(self.pending_events.len());
+                self.pending_events
+                    .insert(insert_pos, ProviderEvent::UsageUpdate(updated_usage));
+            }
+        }
+
+        if let Some(extra_cost) = discarded_cost_usd.filter(|cost| cost.is_finite()) {
+            self.outcome.inline_cost_usd = Some(match self.outcome.inline_cost_usd {
+                Some(existing) if existing.is_finite() => existing + extra_cost,
+                _ => extra_cost,
+            });
+        }
+    }
+
     /// Emit all buffered terminal events downstream in canonical order and return the outcome.
     pub(crate) async fn commit(
         self,
@@ -153,6 +211,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
                 replay_payload: None,
             },
             emit_state,
+            has_usage,
             pending_events,
         });
     }
@@ -194,6 +253,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
                 replay_payload: None,
             },
             emit_state,
+            has_usage,
             pending_events,
         });
     }
@@ -337,6 +397,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
             replay_payload,
         },
         emit_state,
+        has_usage,
         pending_events,
     })
 }

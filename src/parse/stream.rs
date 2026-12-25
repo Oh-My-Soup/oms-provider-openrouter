@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, iter};
 use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
 use oms_provider_support::{
     ReplayPayloadStore, SseDecoder, SseFrame, ThinkTagStreamSplitter, ThinkingCallback,
-    parse_chat_token_usage,
+    TurnAckTracker, parse_chat_token_usage,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     config::LogicalCallIdAllocator,
-    error::{ERROR_FORMAT, OpenRouterError},
+    error::{ERROR_FORMAT, OpenRouterError, is_openrouter_context_overflow},
 };
 
 #[derive(Debug, Clone)]
@@ -63,11 +63,12 @@ impl StreamEmitState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct OpenRouterStreamAccumulator {
     pub(super) emit_state: StreamEmitState,
-    /// When `true`, an earlier attempt of this turn already emitted `RequestAcknowledged`.
-    pub(super) ack_suppressed: bool,
+    /// Shared turn-wide tracker ensuring `RequestAcknowledged` fires at most once across retries
+    /// and `reasoning_details`-stripped fallbacks (`CS-85`).
+    pub(super) ack_tracker: TurnAckTracker,
     pub(super) response_id: Option<String>,
     /// Model that answered, which is another one than requested after a fallback.
     pub(super) response_model: Option<String>,
@@ -88,6 +89,32 @@ pub(super) struct OpenRouterStreamAccumulator {
     pub(super) keepalive_comments_seen: usize,
 }
 
+impl OpenRouterStreamAccumulator {
+    fn new(ack_tracker: TurnAckTracker, seen_any_frame: bool) -> Self {
+        Self {
+            emit_state: StreamEmitState::Pending,
+            ack_tracker,
+            response_id: None,
+            response_model: None,
+            upstream_provider: None,
+            finish_reason_raw: None,
+            native_finish_reason: None,
+            usage: None,
+            inline_cost_usd: None,
+            reasoning_buf: String::new(),
+            reasoning_details: Vec::new(),
+            text_buf: String::new(),
+            think_splitter: ThinkTagStreamSplitter::default(),
+            tool_calls: BTreeMap::new(),
+            refusal_buf: String::new(),
+            had_refusal: false,
+            seen_any_frame,
+            reply_end: ReplyEnd::Normal,
+            keepalive_comments_seen: 0,
+        }
+    }
+}
+
 /// Parse an `OpenRouter` SSE stream split across arbitrary raw byte chunks (safely handling
 /// multi-byte UTF-8 sequences split across chunk boundaries and `: OPENROUTER PROCESSING`
 /// keep-alive comments).
@@ -102,7 +129,14 @@ where
     I: IntoIterator<Item = &'a [u8]>,
 {
     let mut decoder = SseDecoder::new();
-    let mut parser = OpenRouterFrameParser::new(ctx, id_alloc, event_tx, thinking_cb, None, false);
+    let mut parser = OpenRouterFrameParser::new(
+        ctx,
+        id_alloc,
+        event_tx,
+        thinking_cb,
+        None,
+        TurnAckTracker::new(),
+    );
 
     for chunk in chunks {
         decoder.push(chunk);
@@ -139,7 +173,7 @@ impl<'a> OpenRouterFrameParser<'a> {
         event_tx: &'a mpsc::Sender<ProviderEvent>,
         thinking_cb: Option<&'a ThinkingCallback>,
         replay_store: Option<&'a dyn ReplayPayloadStore>,
-        ack_suppressed: bool,
+        ack_tracker: TurnAckTracker,
     ) -> Self {
         Self {
             ctx,
@@ -147,10 +181,7 @@ impl<'a> OpenRouterFrameParser<'a> {
             event_tx,
             thinking_cb,
             replay_store,
-            acc: OpenRouterStreamAccumulator {
-                ack_suppressed,
-                ..OpenRouterStreamAccumulator::default()
-            },
+            acc: OpenRouterStreamAccumulator::new(ack_tracker, false),
             is_done: false,
         }
     }
@@ -258,7 +289,7 @@ pub async fn parse_openrouter_body(
         event_tx,
         thinking_cb,
         None,
-        false,
+        TurnAckTracker::new(),
     )
     .await
     .map_err(|failure| failure.error)?
@@ -275,7 +306,7 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
-    ack_suppressed: bool,
+    ack_tracker: TurnAckTracker,
 ) -> Result<PendingTurnOutcome, BodyParseError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| BodyParseError {
         error: OpenRouterError::MalformedResponse(format!(
@@ -295,17 +326,18 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
 
     if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) = ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter API error");
+        let context_overflow = is_openrouter_context_overflow(None, code.as_deref(), &message);
         return Err(BodyParseError {
-            error: OpenRouterError::ProviderError { code, message },
+            error: OpenRouterError::ProviderError {
+                code,
+                message,
+                context_overflow,
+            },
             emit_state: StreamEmitState::Pending,
         });
     }
 
-    let mut acc = OpenRouterStreamAccumulator {
-        seen_any_frame: true,
-        ack_suppressed,
-        ..OpenRouterStreamAccumulator::default()
-    };
+    let mut acc = OpenRouterStreamAccumulator::new(ack_tracker, true);
 
     if let Err(error) =
         ingest_chunk_object(&payload, &mut acc, ctx, id_alloc, event_tx, thinking_cb).await
@@ -349,7 +381,12 @@ async fn process_sse_frame(
     if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) =
             ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter mid-stream error");
-        return Err(OpenRouterError::ProviderError { code, message });
+        let context_overflow = is_openrouter_context_overflow(None, code.as_deref(), &message);
+        return Err(OpenRouterError::ProviderError {
+            code,
+            message,
+            context_overflow,
+        });
     }
 
     ingest_chunk_object(&payload, acc, ctx, id_alloc, event_tx, thinking_cb).await?;
@@ -408,7 +445,13 @@ async fn ingest_chunk_object(
             if choice.get("error").is_some_and(|error| !error.is_null()) {
                 let (code, message) =
                     ERROR_FORMAT.read_error(choice.get("error"), "OpenRouter choice error");
-                return Err(OpenRouterError::ProviderError { code, message });
+                let context_overflow =
+                    is_openrouter_context_overflow(None, code.as_deref(), &message);
+                return Err(OpenRouterError::ProviderError {
+                    code,
+                    message,
+                    context_overflow,
+                });
             }
 
             if let Some(fr) = choice
@@ -540,7 +583,7 @@ pub(super) async fn ensure_acknowledged(
 ) -> Result<(), OpenRouterError> {
     if !acc.emit_state.is_acknowledged() {
         acc.emit_state = StreamEmitState::Acknowledged;
-        if !acc.ack_suppressed {
+        if acc.ack_tracker.claim_first() {
             send_event(
                 event_tx,
                 ProviderEvent::RequestAcknowledged {

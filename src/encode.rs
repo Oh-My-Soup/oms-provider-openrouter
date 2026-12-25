@@ -355,10 +355,10 @@ pub fn encode_openrouter_request_with_options(
         }
         let stop_sequences = sampling.stop_sequences();
         if stop_sequences.len() > MAX_OPENROUTER_STOP_SEQUENCES {
-            return Err(OpenRouterError::InvalidConfig(format!(
-                "OpenRouter accepts at most {MAX_OPENROUTER_STOP_SEQUENCES} stop sequences, got {}",
-                stop_sequences.len()
-            )));
+            return Err(OpenRouterError::TooManyStopSequences {
+                provided: stop_sequences.len(),
+                max: MAX_OPENROUTER_STOP_SEQUENCES,
+            });
         }
         if !stop_sequences.is_empty() {
             body.insert("stop".to_owned(), json!(stop_sequences));
@@ -604,12 +604,29 @@ fn encode_message_slice(
                             media_type,
                         } => {
                             if let Some(resolver) = image_resolver {
-                                let encoded_image = resolve_and_encode_image_ref(
+                                match resolve_and_encode_image_ref(
                                     blob_ref, media_type, resolver, None,
-                                )?;
-                                parts.push(EncodedMessagePart::Image(
-                                    encoded_image.to_openai_chat_image_url_block(),
-                                ));
+                                ) {
+                                    Ok(encoded_image) => {
+                                        parts.push(EncodedMessagePart::Image(
+                                            encoded_image.to_openai_chat_image_url_block(),
+                                        ));
+                                    }
+                                    Err(
+                                        ImageEncodeError::UnsupportedMediaType { .. }
+                                        | ImageEncodeError::EmptyPayload { .. }
+                                        | ImageEncodeError::PayloadTooLarge { .. }
+                                        | ImageEncodeError::MissingPayload { .. },
+                                    ) => {
+                                        parts.push(EncodedMessagePart::Text(format!(
+                                            "[image_ref: {media_type} {blob_ref}]"
+                                        )));
+                                    }
+                                    Err(
+                                        err @ (ImageEncodeError::NotContentAddressed { .. }
+                                        | ImageEncodeError::DigestMismatch(_)),
+                                    ) => return Err(OpenRouterError::ImageEncode(err)),
+                                }
                             } else {
                                 parts.push(EncodedMessagePart::Text(format!(
                                     "[image_ref: {media_type} {blob_ref}]"

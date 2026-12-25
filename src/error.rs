@@ -1,18 +1,21 @@
 //! Error definitions for `oms-provider-openrouter` (RFC-0001 §4.4 Slot 1, B4, B5, R19).
 
+use std::time::Duration;
+
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::call_correlation::MalformedCorrelationKind;
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
     ReplayDigestMismatch, ResponseFrameError, SseUtf8Error, UnresolvedContribution,
-    WireCallIdConflict, scrub_error_label,
+    WireCallIdConflict, classify_retryable_status, scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
 
 /// How `OpenRouter` reports errors in JSON responses and stream frames.
-pub(crate) const ERROR_FORMAT: JsonErrorFormat =
-    JsonErrorFormat::new(ErrorCodeField::CodeOrNumber).with_text_errors();
+pub(crate) const ERROR_FORMAT: JsonErrorFormat = JsonErrorFormat::new(ErrorCodeField::CodeOrNumber)
+    .with_metadata_error_type()
+    .with_text_errors();
 
 /// Typed errors produced by [`crate::OpenRouterProvider`], request encoding,
 /// SSE/JSON response parsing, and generation metadata queries.
@@ -36,6 +39,10 @@ pub enum OpenRouterError {
     #[error("invalid OpenRouter provider config: {0}")]
     InvalidConfig(String),
 
+    /// Request supplied more stop sequences than `OpenRouter` accepts.
+    #[error("OpenRouter accepts at most {max} stop sequences, got {provided}")]
+    TooManyStopSequences { provided: usize, max: usize },
+
     /// Rejected generation ID containing invalid or injection characters (e.g. `&`, `?`, `/`, `..`).
     #[error("invalid OpenRouter generation ID: {0}")]
     InvalidGenerationId(String),
@@ -46,6 +53,9 @@ pub enum OpenRouterError {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
+        context_overflow: bool,
     },
 
     /// `OpenRouter` emitted an explicit error object (including mid-stream HTTP 200 SSE
@@ -54,6 +64,7 @@ pub enum OpenRouterError {
     ProviderError {
         code: Option<String>,
         message: String,
+        context_overflow: bool,
     },
 
     /// Response payload or SSE byte stream was syntactically or semantically malformed.
@@ -136,20 +147,127 @@ impl From<OpenRouterError> for SdkError {
             OpenRouterError::InvalidConfig(msg) | OpenRouterError::InvalidGenerationId(msg) => {
                 Self::InvalidArgument(msg)
             }
-            OpenRouterError::ImageEncode(ref err) => match err {
-                ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
+            OpenRouterError::TooManyStopSequences { .. } => Self::InvalidArgument(err.to_string()),
+            OpenRouterError::HttpStatus {
+                status,
+                retryable,
+                retry_after,
+                context_overflow,
+                ..
+            } => Self::ProviderRejected {
+                status,
+                retryable,
+                retry_after,
+                context_overflow,
+                message: err.to_string(),
+            },
+            OpenRouterError::ProviderError {
+                ref code,
+                context_overflow,
+                ..
+            } => {
+                let status = parse_provider_error_status(code.as_deref(), context_overflow);
+                let retryable = is_retryable_provider_error(code.as_deref(), context_overflow);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after: None,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            OpenRouterError::ImageEncode(ref img_err) => match img_err {
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
                 | ImageEncodeError::PayloadTooLarge { .. }
                 | ImageEncodeError::NotContentAddressed { .. } => {
-                    Self::InvalidArgument(err.to_string())
+                    Self::InvalidArgument(img_err.to_string())
                 }
-                ImageEncodeError::DigestMismatch(_) => Self::Internal(err.to_string()),
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
             },
             OpenRouterError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            OpenRouterError::MalformedNativeCorrelation { .. }
+            | OpenRouterError::IdOverflow(_)
+            | OpenRouterError::MalformedResponse(_)
+            | OpenRouterError::UnresolvedContribution(_)
+            | OpenRouterError::ReplayIntegrity(_)
+            | OpenRouterError::Json(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+/// Detect `OpenRouter` context-length overflow rejections from typed error codes
+/// (`error.metadata.error_type == "context_length_exceeded"`) or 400 error text.
+pub(crate) fn is_openrouter_context_overflow(
+    status_hint: Option<u16>,
+    code: Option<&str>,
+    message: &str,
+) -> bool {
+    if code.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("context_length_exceeded")) {
+        return true;
+    }
+    if status_hint.is_some_and(|status| status != 400) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context length exceeded")
+        || lower.contains("prompt is too long")
+        || lower.contains("exceeds the context")
+}
+
+pub(crate) fn parse_provider_error_status(code: Option<&str>, context_overflow: bool) -> u16 {
+    if let Some(status) = code.map(str::trim).and_then(|raw| raw.parse::<u16>().ok()) {
+        return status;
+    }
+    if context_overflow {
+        return 400;
+    }
+    match code.map(|raw| raw.trim().to_ascii_lowercase()).as_deref() {
+        Some("rate_limit_exceeded" | "too_many_requests") => 429,
+        Some(
+            "overloaded" | "provider_overloaded" | "service_unavailable" | "provider_unavailable",
+        ) => 503,
+        Some("bad_gateway") => 502,
+        Some("timeout" | "gateway_timeout" | "request_timeout") => 504,
+        Some("authentication_error" | "unauthorized") => 401,
+        Some("insufficient_credits" | "payment_required") => 402,
+        Some("permission_denied" | "forbidden" | "moderation_flagged") => 403,
+        Some("not_found" | "model_not_found") => 404,
+        Some("invalid_request_error" | "bad_request" | "validation_error") => 400,
+        _ => 500,
+    }
+}
+
+/// Returns `true` when an `OpenRouter` in-stream or JSON `ProviderError` represents a transient
+/// upstream failure eligible for pre-delta retry and runtime fallback (`CS-34`, `CS-85`).
+pub(crate) fn is_retryable_provider_error(code: Option<&str>, context_overflow: bool) -> bool {
+    if context_overflow {
+        return false;
+    }
+    if let Some(status) = code.map(str::trim).and_then(|raw| raw.parse::<u16>().ok()) {
+        return classify_retryable_status(status).is_retryable();
+    }
+    matches!(
+        code.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some(
+            "rate_limit_exceeded"
+                | "too_many_requests"
+                | "overloaded"
+                | "provider_overloaded"
+                | "service_unavailable"
+                | "provider_unavailable"
+                | "bad_gateway"
+                | "timeout"
+                | "gateway_timeout"
+                | "request_timeout"
+                | "server_error"
+                | "internal_error"
+                | "internal_server_error"
+        )
+    )
 }
