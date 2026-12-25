@@ -7,15 +7,20 @@ pub use oms_provider_support::call_correlation::MalformedCorrelationKind;
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
     ReplayDigestMismatch, ResponseFrameError, SseUtf8Error, UnresolvedContribution,
-    WireCallIdConflict, classify_retryable_status, scrub_error_label,
+    WireCallIdConflict, classify_retryable_status, parse_error_json, scrub_error_label,
 };
 use oms_sdk::SdkError;
+use serde_json::Value;
 use thiserror::Error;
 
 /// How `OpenRouter` reports errors in JSON responses and stream frames.
-pub(crate) const ERROR_FORMAT: JsonErrorFormat = JsonErrorFormat::new(ErrorCodeField::CodeOrNumber)
-    .with_metadata_error_type()
-    .with_text_errors();
+///
+/// Always prefers `error.code` (numeric or string) over `error.metadata.error_type` so
+/// authoritative HTTP status codes (e.g. `400`, `401`, `500`, `502`) are never overwritten by
+/// provider-specific typed error names; `error.metadata.error_type` is inspected separately for
+/// `context_length_exceeded` and used only as a fallback when `error.code` is absent.
+pub(crate) const ERROR_FORMAT: JsonErrorFormat =
+    JsonErrorFormat::new(ErrorCodeField::CodeOrNumber).with_text_errors();
 
 /// Typed errors produced by [`crate::OpenRouterProvider`], request encoding,
 /// SSE/JSON response parsing, and generation metadata queries.
@@ -199,14 +204,63 @@ impl From<OpenRouterError> for SdkError {
     }
 }
 
+/// Extract `(code, message, context_overflow)` from a JSON `error` object or string (`CS-85`).
+///
+/// Prefers `error.code` (numeric or string) when present so numeric HTTP status codes like `400`,
+/// `401`, `500`, and `502` are preserved intact, while inspecting `error.metadata.error_type`
+/// independently for `context_length_exceeded` (and falling back to it only when `error.code` is
+/// absent).
+pub(crate) fn read_openrouter_error(
+    error: Option<&Value>,
+    default_message: &str,
+) -> (Option<String>, String, bool) {
+    let (code, message) = ERROR_FORMAT.read_error(error, default_message);
+    let metadata_error_type = extract_metadata_error_type(error);
+    let context_overflow =
+        is_openrouter_context_overflow(None, code.as_deref(), metadata_error_type, &message);
+    let effective_code = code.or_else(|| metadata_error_type.map(scrub_error_label));
+    (effective_code, message, context_overflow)
+}
+
+/// Extract `(provider_code, body_excerpt, context_overflow)` from a non-2xx `OpenRouter` HTTP
+/// error body (`CS-85`).
+pub(crate) fn read_openrouter_http_error(
+    status: u16,
+    body: &[u8],
+) -> (Option<String>, String, bool) {
+    let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(body);
+    let parsed = parse_error_json(body);
+    let metadata_error_type =
+        extract_metadata_error_type(parsed.as_ref().and_then(|payload| payload.get("error")));
+    let context_overflow = is_openrouter_context_overflow(
+        Some(status),
+        provider_code.as_deref(),
+        metadata_error_type,
+        &body_excerpt,
+    );
+    let effective_code = provider_code.or_else(|| metadata_error_type.map(scrub_error_label));
+    (effective_code, body_excerpt, context_overflow)
+}
+
+fn extract_metadata_error_type(error: Option<&Value>) -> Option<&str> {
+    error
+        .and_then(|val| val.get("metadata"))
+        .and_then(|meta| meta.get("error_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// Detect `OpenRouter` context-length overflow rejections from typed error codes
 /// (`error.metadata.error_type == "context_length_exceeded"`) or 400 error text.
 pub(crate) fn is_openrouter_context_overflow(
     status_hint: Option<u16>,
     code: Option<&str>,
+    metadata_error_type: Option<&str>,
     message: &str,
 ) -> bool {
-    if code.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("context_length_exceeded")) {
+    let is_overflow_code = |raw: &str| raw.trim().eq_ignore_ascii_case("context_length_exceeded");
+    if metadata_error_type.is_some_and(is_overflow_code) || code.is_some_and(is_overflow_code) {
         return true;
     }
     if status_hint.is_some_and(|status| status != 400) {
@@ -228,17 +282,17 @@ pub(crate) fn parse_provider_error_status(code: Option<&str>, context_overflow: 
         return 400;
     }
     match code.map(|raw| raw.trim().to_ascii_lowercase()).as_deref() {
-        Some("rate_limit_exceeded" | "too_many_requests") => 429,
-        Some(
-            "overloaded" | "provider_overloaded" | "service_unavailable" | "provider_unavailable",
-        ) => 503,
-        Some("bad_gateway") => 502,
+        Some("rate_limit_exceeded" | "too_many_requests" | "rate_limit") => 429,
+        Some("overloaded" | "provider_overloaded" | "service_unavailable") => 503,
+        Some("bad_gateway" | "provider_unavailable") => 502,
         Some("timeout" | "gateway_timeout" | "request_timeout") => 504,
-        Some("authentication_error" | "unauthorized") => 401,
+        Some("authentication" | "authentication_error" | "unauthorized") => 401,
         Some("insufficient_credits" | "payment_required") => 402,
         Some("permission_denied" | "forbidden" | "moderation_flagged") => 403,
         Some("not_found" | "model_not_found") => 404,
-        Some("invalid_request_error" | "bad_request" | "validation_error") => 400,
+        Some("invalid_request" | "invalid_request_error" | "bad_request" | "validation_error") => {
+            400
+        }
         _ => 500,
     }
 }
@@ -257,6 +311,7 @@ pub(crate) fn is_retryable_provider_error(code: Option<&str>, context_overflow: 
         Some(
             "rate_limit_exceeded"
                 | "too_many_requests"
+                | "rate_limit"
                 | "overloaded"
                 | "provider_overloaded"
                 | "service_unavailable"
@@ -265,6 +320,8 @@ pub(crate) fn is_retryable_provider_error(code: Option<&str>, context_overflow: 
                 | "timeout"
                 | "gateway_timeout"
                 | "request_timeout"
+                | "server"
+                | "unmapped"
                 | "server_error"
                 | "internal_error"
                 | "internal_server_error"

@@ -636,6 +636,7 @@ fn details_per_request(broker: &ScriptedBroker) -> Vec<usize> {
 }
 
 const REFUSED: &[u8] = b"{\"error\":{\"code\":400,\"message\":\"Provider returned error\"}}";
+const REFUSED_TYPED: &[u8] = b"{\"error\":{\"code\":400,\"message\":\"Provider returned error\",\"metadata\":{\"error_type\":\"invalid_request\"}}}";
 
 #[tokio::test]
 async fn refused_reasoning_is_left_out_of_a_second_request_and_of_later_ones() {
@@ -646,10 +647,17 @@ async fn refused_reasoning_is_left_out_of_a_second_request_and_of_later_ones() {
         b"\n\n",
     ]
     .concat();
+    let typed_stream_error = [
+        b": OPENROUTER PROCESSING\n\ndata: ".as_slice(),
+        REFUSED_TYPED,
+        b"\n\n",
+    ]
+    .concat();
     for (status, refusal) in [
         (400, REFUSED),
         (404, REFUSED),
         (200, stream_error.as_slice()),
+        (200, typed_stream_error.as_slice()),
     ] {
         let broker = Arc::new(ScriptedBroker::default());
         broker.respond(status, &[refusal]);

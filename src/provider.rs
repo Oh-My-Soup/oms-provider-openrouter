@@ -36,9 +36,7 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedOpenRouterRequest,
         encode_openrouter_request_with_options,
     },
-    error::{
-        ERROR_FORMAT, OpenRouterError, is_openrouter_context_overflow, is_retryable_provider_error,
-    },
+    error::{OpenRouterError, is_retryable_provider_error, read_openrouter_http_error},
     generation::{OpenRouterGenerationStats, fetch_generation_stats},
     parse::{
         OpenRouterFrameParser, OpenRouterTurnOutcome, ParseContext, PendingTurnOutcome,
@@ -401,12 +399,8 @@ impl OpenRouterProvider {
             let classification =
                 classify_http_response(status, &response.headers, self.clock.now_unix_ms());
             let body = ResponseBody::new(response).read_error_body().await;
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&body);
-            let context_overflow = is_openrouter_context_overflow(
-                Some(status),
-                provider_code.as_deref(),
-                &body_excerpt,
-            );
+            let (provider_code, body_excerpt, context_overflow) =
+                read_openrouter_http_error(status, &body);
             return match classification {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
                     let failed = FailedAttempt::before_events(OpenRouterError::HttpStatus {
@@ -763,7 +757,13 @@ impl FailedAttempt {
                     !context_overflow
                         && matches!(
                             code.as_deref(),
-                            Some("400" | "404" | "invalid_request_error" | "bad_request")
+                            Some(
+                                "400"
+                                    | "404"
+                                    | "invalid_request"
+                                    | "invalid_request_error"
+                                    | "bad_request"
+                            )
                         )
                 }
                 _ => false,

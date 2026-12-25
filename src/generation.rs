@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::{
     config::{EpochSnapshot, OpenRouterConfig, PROVIDER_MODULE_ID},
-    error::{ERROR_FORMAT, OpenRouterError},
+    error::{OpenRouterError, read_openrouter_error, read_openrouter_http_error},
 };
 
 /// Maximum permitted length in bytes for an `OpenRouter` generation ID.
@@ -141,10 +141,8 @@ pub fn parse_generation_stats_body(
     })?;
 
     if payload.get("error").is_some_and(|error| !error.is_null()) {
-        let (code, message) =
-            ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter generation query error");
-        let context_overflow =
-            crate::error::is_openrouter_context_overflow(None, code.as_deref(), &message);
+        let (code, message, context_overflow) =
+            read_openrouter_error(payload.get("error"), "OpenRouter generation query error");
         return Err(OpenRouterError::ProviderError {
             code,
             message,
@@ -228,12 +226,8 @@ pub async fn fetch_generation_stats(
         .map_err(OpenRouterError::Broker)?;
 
     if !(200..300).contains(&http_resp.status) {
-        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
-        let context_overflow = crate::error::is_openrouter_context_overflow(
-            Some(http_resp.status),
-            provider_code.as_deref(),
-            &body_excerpt,
-        );
+        let (provider_code, body_excerpt, context_overflow) =
+            read_openrouter_http_error(http_resp.status, &http_resp.body);
         return Err(OpenRouterError::HttpStatus {
             status: http_resp.status,
             provider_code,

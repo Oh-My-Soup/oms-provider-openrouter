@@ -39,8 +39,10 @@ pub(crate) struct PendingTurnOutcome {
 }
 
 impl PendingTurnOutcome {
-    /// Fold token usage and inline USD cost from earlier discarded benign empty replies into this
-    /// final outcome and its buffered terminal events before committing downstream.
+    /// Record token usage from earlier discarded benign empty replies on
+    /// [`OpenRouterTurnOutcome::discarded_empty_usage`] (keeping `turn.usage` equal to the final
+    /// reply's context size for runtime compaction/TUI tracking) and fold discarded USD cost into
+    /// [`OpenRouterTurnOutcome::inline_cost_usd`].
     pub(crate) fn add_discarded_accounting(
         &mut self,
         discarded_usage: TokenUsage,
@@ -48,44 +50,7 @@ impl PendingTurnOutcome {
         discarded_cost_usd: Option<f64>,
     ) {
         if had_discarded_usage {
-            let usage = &mut self.outcome.turn.usage;
-            usage.input_tokens = usage
-                .input_tokens
-                .saturating_add(discarded_usage.input_tokens);
-            usage.output_tokens = usage
-                .output_tokens
-                .saturating_add(discarded_usage.output_tokens);
-            usage.cached_input_tokens = usage
-                .cached_input_tokens
-                .saturating_add(discarded_usage.cached_input_tokens);
-            usage.reasoning_tokens = usage
-                .reasoning_tokens
-                .saturating_add(discarded_usage.reasoning_tokens);
-            self.has_usage = true;
-
-            let updated_usage = self.outcome.turn.usage;
-            let mut updated_usage_event = false;
-            for event in &mut self.pending_events {
-                match event {
-                    ProviderEvent::UsageUpdate(existing) => {
-                        *existing = updated_usage;
-                        updated_usage_event = true;
-                    }
-                    ProviderEvent::Completed(turn) => {
-                        turn.usage = updated_usage;
-                    }
-                    _ => {}
-                }
-            }
-            if !updated_usage_event {
-                let insert_pos = self
-                    .pending_events
-                    .iter()
-                    .position(|event| matches!(event, ProviderEvent::Completed(_)))
-                    .unwrap_or(self.pending_events.len());
-                self.pending_events
-                    .insert(insert_pos, ProviderEvent::UsageUpdate(updated_usage));
-            }
+            self.outcome.discarded_empty_usage = Some(discarded_usage);
         }
 
         if let Some(extra_cost) = discarded_cost_usd.filter(|cost| cost.is_finite()) {
@@ -204,6 +169,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
         return Ok(PendingTurnOutcome {
             outcome: OpenRouterTurnOutcome {
                 turn,
+                discarded_empty_usage: None,
                 inline_cost_usd: acc.inline_cost_usd,
                 upstream_provider: acc.upstream_provider,
                 native_finish_reason: acc.native_finish_reason,
@@ -246,6 +212,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
         return Ok(PendingTurnOutcome {
             outcome: OpenRouterTurnOutcome {
                 turn,
+                discarded_empty_usage: None,
                 inline_cost_usd: acc.inline_cost_usd,
                 upstream_provider: acc.upstream_provider,
                 native_finish_reason: acc.native_finish_reason,
@@ -390,6 +357,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
     Ok(PendingTurnOutcome {
         outcome: OpenRouterTurnOutcome {
             turn,
+            discarded_empty_usage: None,
             inline_cost_usd: acc.inline_cost_usd,
             upstream_provider: acc.upstream_provider,
             native_finish_reason: acc.native_finish_reason,

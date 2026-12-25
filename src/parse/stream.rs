@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     config::LogicalCallIdAllocator,
-    error::{ERROR_FORMAT, OpenRouterError, is_openrouter_context_overflow},
+    error::{OpenRouterError, read_openrouter_error},
 };
 
 #[derive(Debug, Clone)]
@@ -325,8 +325,8 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
     }
 
     if payload.get("error").is_some_and(|error| !error.is_null()) {
-        let (code, message) = ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter API error");
-        let context_overflow = is_openrouter_context_overflow(None, code.as_deref(), &message);
+        let (code, message, context_overflow) =
+            read_openrouter_error(payload.get("error"), "OpenRouter API error");
         return Err(BodyParseError {
             error: OpenRouterError::ProviderError {
                 code,
@@ -379,9 +379,8 @@ async fn process_sse_frame(
     // Mid-stream OpenRouter HTTP 200 SSE error framing, e.g.:
     // `data: {"error": {"code": 402, "message": "Insufficient credits"}}`
     if payload.get("error").is_some_and(|error| !error.is_null()) {
-        let (code, message) =
-            ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter mid-stream error");
-        let context_overflow = is_openrouter_context_overflow(None, code.as_deref(), &message);
+        let (code, message, context_overflow) =
+            read_openrouter_error(payload.get("error"), "OpenRouter mid-stream error");
         return Err(OpenRouterError::ProviderError {
             code,
             message,
@@ -443,10 +442,8 @@ async fn ingest_chunk_object(
     if let Some(choices) = payload.get("choices").and_then(Value::as_array) {
         if let Some(choice) = choices.first() {
             if choice.get("error").is_some_and(|error| !error.is_null()) {
-                let (code, message) =
-                    ERROR_FORMAT.read_error(choice.get("error"), "OpenRouter choice error");
-                let context_overflow =
-                    is_openrouter_context_overflow(None, code.as_deref(), &message);
+                let (code, message, context_overflow) =
+                    read_openrouter_error(choice.get("error"), "OpenRouter choice error");
                 return Err(OpenRouterError::ProviderError {
                     code,
                     message,

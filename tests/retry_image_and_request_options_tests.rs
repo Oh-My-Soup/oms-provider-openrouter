@@ -901,8 +901,15 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
 
     let events = drain_events(rx).await;
     assert_eq!(turn.response_id.as_deref(), Some("gen-answer"));
-    assert_eq!(turn.usage.input_tokens, 24);
+    // `turn.usage` reflects only the final reply so runtime context-size tracking is not inflated.
+    assert_eq!(turn.usage.input_tokens, 12);
     assert_eq!(turn.usage.output_tokens, 3);
+    // Earlier discarded empty-reply tokens are reported separately on `OpenRouterTurnOutcome`.
+    let discarded = outcome
+        .discarded_empty_usage
+        .expect("discarded empty reply usage must be tracked separately");
+    assert_eq!(discarded.input_tokens, 12);
+    assert_eq!(discarded.output_tokens, 0);
     assert!(
         outcome
             .inline_cost_usd
@@ -916,10 +923,10 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
             text: "Actual response".to_owned(),
         }]
     );
-    // UsageUpdate emitted downstream also reflects cumulative billed tokens.
+    // UsageUpdate emitted downstream reflects the final reply's context usage.
     assert!(events.iter().any(|event| matches!(
         event,
-        ProviderEvent::UsageUpdate(usage) if usage.input_tokens == 24 && usage.output_tokens == 3
+        ProviderEvent::UsageUpdate(usage) if usage.input_tokens == 12 && usage.output_tokens == 3
     )));
     // First attempt emits RequestAcknowledged immediately; retry suppresses duplicate ack.
     let ack_ids: Vec<Option<String>> = events
@@ -1759,7 +1766,7 @@ async fn http_and_stream_errors_convert_to_structured_sdk_provider_rejected() {
     )
     .expect("provider");
     let (tx4, _rx4) = mpsc::channel(4);
-    let err4 = ModelProvider::stream_turn(&prov_sse_overflow, plan, tx4)
+    let err4 = ModelProvider::stream_turn(&prov_sse_overflow, plan.clone(), tx4)
         .await
         .expect_err("in-stream metadata context_length_exceeded must convert to ProviderRejected");
     assert!(matches!(
@@ -1769,6 +1776,130 @@ async fn http_and_stream_errors_convert_to_structured_sdk_provider_rejected() {
             retryable: false,
             retry_after: None,
             context_overflow: true,
+            ..
+        }
+    ));
+
+    // 5. HTTP 200 in-stream 500 with `metadata.error_type == "server"` preserves numeric status
+    //    500, retries pre-delta and recovers, and reports retryable=true when exhausted.
+    let broker_500_retry = Arc::new(HeaderAwareScriptedBroker::default());
+    broker_500_retry.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"error\":{\"code\":500,\"message\":\"Provider returned error\",\"metadata\":{\"error_type\":\"server\"}}}\n\n",
+        ],
+    );
+    broker_500_retry.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"id\":\"gen-after-500-server\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ],
+    );
+    let prov_500_retry = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-pr-500-server").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(fast_retry_policy(2, 0)),
+        Arc::clone(&broker_500_retry) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx5, _rx5) = mpsc::channel(8);
+    let recovered = ModelProvider::stream_turn(&prov_500_retry, plan.clone(), tx5)
+        .await
+        .expect("pre-delta 500 with metadata.error_type=server must retry and recover");
+    assert_eq!(
+        recovered.response_id.as_deref(),
+        Some("gen-after-500-server")
+    );
+
+    // Exhausted 500 with `unmapped` -> status 500, retryable: true.
+    let broker_500_unmapped = Arc::new(HeaderAwareScriptedBroker::default());
+    broker_500_unmapped.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"error\":{\"code\":500,\"message\":\"Provider returned error\",\"metadata\":{\"error_type\":\"unmapped\"}}}\n\n",
+        ],
+    );
+    let prov_500_unmapped = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-pr-500-unmapped").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker_500_unmapped) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx5b, _rx5b) = mpsc::channel(4);
+    let err5b = ModelProvider::stream_turn(&prov_500_unmapped, plan.clone(), tx5b)
+        .await
+        .expect_err("exhausted 500/unmapped must return retryable 500 ProviderRejected");
+    assert!(matches!(
+        err5b,
+        SdkError::ProviderRejected {
+            status: 500,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 6. Numeric `error.code` takes precedence over `metadata.error_type` for status codes:
+    //    401 + `authentication` -> status 401 (non-retryable); 502 + `provider_unavailable` -> 502 (retryable).
+    let broker_typed_codes = Arc::new(HeaderAwareScriptedBroker::default());
+    broker_typed_codes.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"error\":{\"code\":401,\"message\":\"Invalid auth\",\"metadata\":{\"error_type\":\"authentication\"}}}\n\n",
+        ],
+    );
+    broker_typed_codes.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"error\":{\"code\":502,\"message\":\"Upstream down\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}\n\n",
+        ],
+    );
+    let prov_typed = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-pr-typed").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker_typed_codes) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx6, _rx6) = mpsc::channel(4);
+    let err6 = ModelProvider::stream_turn(&prov_typed, plan.clone(), tx6)
+        .await
+        .expect_err("401/authentication must keep status 401");
+    assert!(matches!(
+        err6,
+        SdkError::ProviderRejected {
+            status: 401,
+            retryable: false,
+            context_overflow: false,
+            ..
+        }
+    ));
+    let (tx7, _rx7) = mpsc::channel(4);
+    let err7 = ModelProvider::stream_turn(&prov_typed, plan, tx7)
+        .await
+        .expect_err("502/provider_unavailable must keep status 502");
+    assert!(matches!(
+        err7,
+        SdkError::ProviderRejected {
+            status: 502,
+            retryable: true,
+            context_overflow: false,
             ..
         }
     ));
