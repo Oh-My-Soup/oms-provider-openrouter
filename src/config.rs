@@ -6,7 +6,7 @@ use std::fmt;
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -308,6 +308,9 @@ pub struct OpenRouterConfig {
     /// Whether to include `"stream_options": { "include_usage": true }` and `"usage": { "include": true }`.
     #[serde(default = "default_true")]
     pub include_usage: bool,
+    /// Bounded pre-delta transient HTTP and empty-completion retry policy (`R9`, `R13`).
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 #[expect(
@@ -317,8 +320,12 @@ pub struct OpenRouterConfig {
 impl fmt::Debug for OpenRouterConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenRouterConfig")
-            .field("endpoint_url", &self.endpoint_url)
-            .field("generation_endpoint_url", &self.generation_endpoint_url)
+            // An address that was not validated yet can contain a password or a key.
+            .field("endpoint_url", &"<REDACTED>")
+            .field(
+                "generation_endpoint_url",
+                &self.generation_endpoint_url.as_ref().map(|_| "<REDACTED>"),
+            )
             .field("model", &self.model)
             .field("account_affinity", &self.account_affinity)
             .field("secret_handle", &"<REDACTED>")
@@ -341,6 +348,7 @@ impl fmt::Debug for OpenRouterConfig {
             .field("timeout_ms", &self.timeout_ms)
             .field("stream", &self.stream)
             .field("include_usage", &self.include_usage)
+            .field("retry_policy", &self.retry_policy)
             .finish()
     }
 }
@@ -394,6 +402,7 @@ impl OpenRouterConfig {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stream: true,
             include_usage: true,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -508,6 +517,11 @@ impl OpenRouterConfig {
         self
     }
 
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
     /// Validate structural and security invariants of this configuration.
     pub fn validate(&self) -> Result<(), OpenRouterError> {
         validate_http_url("endpoint_url", &self.endpoint_url)?;
@@ -598,6 +612,11 @@ fn validate_http_url(field: &str, raw: &str) -> Result<(), OpenRouterError> {
     if parsed.host_str().is_none() {
         return Err(OpenRouterError::InvalidConfig(format!(
             "{field} is missing a host"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(OpenRouterError::InvalidConfig(format!(
+            "{field} must not include query parameters or fragments"
         )));
     }
     Ok(())

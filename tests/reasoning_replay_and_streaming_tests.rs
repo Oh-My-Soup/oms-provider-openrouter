@@ -6,6 +6,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -22,7 +23,7 @@ use oms_provider_openrouter::{
     EncodeOptions, FixedClock, OpenRouterConfig, OpenRouterError, OpenRouterProvider,
     encode_openrouter_request_with_options, is_anthropic_model, model_family,
 };
-use oms_provider_support::{InMemoryReplayPayloadStore, ReplayPayloadStore};
+use oms_provider_support::{InMemoryReplayPayloadStore, ReplayPayloadStore, RetryPolicy};
 use oms_sdk::{
     HttpBrokerStreamResponse, HttpCredentialBroker, InMemoryContributionResolver, SdkError,
 };
@@ -635,6 +636,7 @@ fn details_per_request(broker: &ScriptedBroker) -> Vec<usize> {
 }
 
 const REFUSED: &[u8] = b"{\"error\":{\"code\":400,\"message\":\"Provider returned error\"}}";
+const REFUSED_TYPED: &[u8] = b"{\"error\":{\"code\":400,\"message\":\"Provider returned error\",\"metadata\":{\"error_type\":\"invalid_request\"}}}";
 
 #[tokio::test]
 async fn refused_reasoning_is_left_out_of_a_second_request_and_of_later_ones() {
@@ -645,10 +647,17 @@ async fn refused_reasoning_is_left_out_of_a_second_request_and_of_later_ones() {
         b"\n\n",
     ]
     .concat();
+    let typed_stream_error = [
+        b": OPENROUTER PROCESSING\n\ndata: ".as_slice(),
+        REFUSED_TYPED,
+        b"\n\n",
+    ]
+    .concat();
     for (status, refusal) in [
         (400, REFUSED),
         (404, REFUSED),
         (200, stream_error.as_slice()),
+        (200, typed_stream_error.as_slice()),
     ] {
         let broker = Arc::new(ScriptedBroker::default());
         broker.respond(status, &[refusal]);
@@ -665,6 +674,86 @@ async fn refused_reasoning_is_left_out_of_a_second_request_and_of_later_ones() {
         }
         assert_eq!(details_per_request(&broker), [2, 0, 0], "{status}");
     }
+}
+
+#[tokio::test]
+async fn reasoning_details_fallback_shares_ack_tracker_and_retry_budget() {
+    let (request, store) = conversation("anthropic/claude-sonnet-4").await;
+    let fast_policy = |max_attempts: u32| {
+        RetryPolicy::default()
+            .with_max_attempts(max_attempts)
+            .with_base_delay(Duration::from_millis(1))
+            .with_max_delay(Duration::from_millis(5))
+            .with_max_total_wait(Duration::from_secs(1))
+            .with_empty_completion_retries(0)
+    };
+
+    // Scenario A: first attempt sends an acknowledging chunk then a pre-delta 502 error,
+    // its retry gets HTTP 400 (refused reasoning), and the reasoning-stripped fallback
+    // succeeds. `RequestAcknowledged` must be emitted exactly once across the entire turn.
+    let ack_then_502 = concat!(
+        "data: {\"id\":\"ack-first\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"error\":{\"code\":502,\"message\":\"Upstream bad gateway\"}}\n\n",
+    );
+    let broker_ack = Arc::new(ScriptedBroker::default());
+    broker_ack.respond(200, &[ack_then_502.as_bytes()]);
+    broker_ack.respond(400, &[REFUSED]);
+    broker_ack.respond(200, &[REPLY.as_bytes()]);
+    let provider_ack = OpenRouterProvider::new(
+        config("anthropic/claude-sonnet-4").with_retry_policy(fast_policy(3)),
+        Arc::clone(&broker_ack) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1)))
+    .with_replay_store(Arc::clone(&store) as Arc<dyn ReplayPayloadStore>);
+
+    let (tx_ack, mut rx_ack) = mpsc::channel(32);
+    provider_ack
+        .stream_turn_typed(request.clone(), tx_ack)
+        .await
+        .expect("fallback should succeed after pre-delta 502 and 400");
+    let events_ack = drain(&mut rx_ack);
+    let ack_ids: Vec<Option<String>> = events_ack
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::RequestAcknowledged { response_id, .. } => Some(response_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ack_ids, vec![Some("ack-first".to_owned())]);
+    assert_eq!(details_per_request(&broker_ack), [2, 2, 0]);
+
+    // Scenario B: with `max_attempts = 2` (1 transient retry total), consuming that transient
+    // retry before the 400 leaves 0 transient retries for the reasoning-stripped fallback,
+    // so a 503 on the fallback fails immediately instead of starting a fresh retry budget.
+    let broker_budget = Arc::new(ScriptedBroker::default());
+    broker_budget.respond(
+        502,
+        &[b"{\"error\":{\"code\":502,\"message\":\"bad gateway\"}}"],
+    );
+    broker_budget.respond(400, &[REFUSED]);
+    broker_budget.respond(
+        503,
+        &[b"{\"error\":{\"code\":503,\"message\":\"unavailable\"}}"],
+    );
+    let provider_budget = OpenRouterProvider::new(
+        config("anthropic/claude-sonnet-4").with_retry_policy(fast_policy(2)),
+        Arc::clone(&broker_budget) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1)))
+    .with_replay_store(Arc::clone(&store) as Arc<dyn ReplayPayloadStore>);
+
+    let (tx_budget, _rx_budget) = mpsc::channel(32);
+    let err = provider_budget
+        .stream_turn_typed(request, tx_budget)
+        .await
+        .expect_err("fallback must not receive a fresh transient retry budget");
+    assert!(matches!(
+        err,
+        OpenRouterError::HttpStatus { status: 503, .. }
+    ));
+    assert_eq!(details_per_request(&broker_budget), [2, 2, 0]);
 }
 
 #[tokio::test]

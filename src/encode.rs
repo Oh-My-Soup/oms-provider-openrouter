@@ -6,26 +6,37 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
-    LogicalCallId, MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
-    ToolCallSpec, ToolDescriptor, ToolResultBlock,
+    BlobRef, CacheRetention, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest,
+    ExecutionOwner, LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId,
+    ProviderRequestPlan, ReplayCompatibilityKey, SamplingParams, ServiceTier, ToolCallSpec,
+    ToolDescriptor, ToolResultBlock,
 };
-pub use oms_provider_support::encode_tool_outcome;
 use oms_provider_support::{
     ReplayPayloadStore, extract_host_call_order, full_history_call_ids, join_instructions,
     order_tool_results, resolve_request_contributions, scrub_error_label, strip_leading_think_tags,
     turn_local_position,
 };
+pub use oms_provider_support::{
+    encode_tool_outcome,
+    media::{
+        EncodedImageBlock, ImageEncodeError, ImagePayloadResolver, InMemoryImagePayloadResolver,
+    },
+};
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::{prefix::PrefixDigest, reasoning_replay::StoredReasoning};
+pub use self::images::{OPENROUTER_MAX_REQUEST_IMAGE_BASE64_BYTES, OPENROUTER_MAX_REQUEST_IMAGES};
+use self::{images::RequestImages, prefix::PrefixDigest, reasoning_replay::StoredReasoning};
 use crate::{
     config::OpenRouterConfig,
     error::{MalformedCorrelationKind, OpenRouterError},
     model_rules::is_anthropic_model,
 };
 
+/// Maximum number of stop sequences accepted by `OpenRouter` Chat Completions.
+pub const MAX_OPENROUTER_STOP_SEQUENCES: usize = 4;
+
+mod images;
 mod prefix;
 mod reasoning_replay;
 
@@ -38,6 +49,10 @@ pub struct EncodeOptions<'a> {
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
     /// Payloads with `reasoning_details` that must not be sent.
     pub refused_reasoning: Option<&'a HashSet<BlobRef>>,
+    /// Resolver for multimodal [`ContentBlock::ImageRef`] payloads.
+    pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
+    /// Additive [`ModelRequestOptions`] (service tier, cache retention, sampling controls).
+    pub request_options: Option<&'a ModelRequestOptions>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -48,6 +63,8 @@ impl<'a> EncodeOptions<'a> {
             contribution_resolver: None,
             replay_store: None,
             refused_reasoning: None,
+            image_resolver: None,
+            request_options: None,
         }
     }
 
@@ -71,6 +88,16 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_refused_reasoning(mut self, refused: &'a HashSet<BlobRef>) -> Self {
         self.refused_reasoning = Some(refused);
+        self
+    }
+
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_request_options(mut self, options: &'a ModelRequestOptions) -> Self {
+        self.request_options = Some(options);
         self
     }
 }
@@ -205,6 +232,9 @@ pub fn encode_openrouter_request_with_options(
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedOpenRouterRequest, OpenRouterError> {
     config.validate()?;
+    if let Some(request_options) = options.request_options {
+        request_options.validate()?;
+    }
 
     let model = effective_model(config, plan).to_owned();
     let compat_key = config.compatibility_key_for_model(&model);
@@ -252,10 +282,12 @@ pub fn encode_openrouter_request_with_options(
         options.refused_reasoning,
         PrefixDigest::new(&tools)?,
     )?;
+    let mut images = RequestImages::resolve(&plan.messages, options.image_resolver)?;
     encode_message_slice(
         &plan.messages,
         &contributions.turn_local,
         config.strip_thinking_history,
+        &mut images,
         &mut reasoning,
         &call_id_by_logical,
         &mut wire_messages,
@@ -263,9 +295,17 @@ pub fn encode_openrouter_request_with_options(
 
     let (prefix_digest, sent_reasoning) = reasoning.finish(&wire_messages)?;
 
+    let cache_retention = options
+        .request_options
+        .map_or(CacheRetention::Default, |opts| opts.cache_retention);
     let mut anthropic_cache_control_applied = false;
-    if config.enable_anthropic_cache_control && is_anthropic_model(&model) {
-        anthropic_cache_control_applied = apply_anthropic_cache_control(&mut wire_messages);
+    if let Some(cache_control) = effective_anthropic_cache_control(
+        config.enable_anthropic_cache_control,
+        cache_retention,
+        &model,
+    ) {
+        anthropic_cache_control_applied =
+            apply_anthropic_cache_control(&mut wire_messages, &cache_control);
     }
 
     let mut body = Map::new();
@@ -295,8 +335,47 @@ pub fn encode_openrouter_request_with_options(
         }
     }
 
-    if let Some(max_tokens) = config.max_output_tokens {
+    let sampling = options
+        .request_options
+        .and_then(|opts| opts.sampling.as_ref());
+
+    if let Some(max_tokens) = sampling
+        .and_then(SamplingParams::max_output_tokens)
+        .or(config.max_output_tokens)
+    {
         body.insert("max_tokens".to_owned(), json!(max_tokens));
+    }
+
+    if let Some(sampling) = sampling {
+        if let Some(temperature) = sampling.temperature() {
+            body.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(top_p) = sampling.top_p() {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        if let Some(top_k) = sampling.top_k() {
+            body.insert("top_k".to_owned(), json!(top_k));
+        }
+        let stop_sequences = sampling.stop_sequences();
+        if stop_sequences.len() > MAX_OPENROUTER_STOP_SEQUENCES {
+            return Err(OpenRouterError::TooManyStopSequences {
+                provided: stop_sequences.len(),
+                max: MAX_OPENROUTER_STOP_SEQUENCES,
+            });
+        }
+        if !stop_sequences.is_empty() {
+            body.insert("stop".to_owned(), json!(stop_sequences));
+        }
+    }
+
+    if let Some(service_tier) = options
+        .request_options
+        .and_then(|opts| encode_service_tier(opts.service_tier))
+    {
+        body.insert(
+            "service_tier".to_owned(),
+            Value::String(service_tier.to_owned()),
+        );
     }
 
     if let Some(ref prefs) = config.provider_preferences {
@@ -368,10 +447,34 @@ fn encode_openrouter_reasoning_field(config: &OpenRouterConfig, body: &mut Map<S
     }
 }
 
-/// Inject `OpenRouter` Anthropic prompt-caching breakpoints (`cache_control: { "type": "ephemeral" }`)
-/// onto the system prefix message (if present) and onto the last non-empty text message
+const fn encode_service_tier(service_tier: ServiceTier) -> Option<&'static str> {
+    match service_tier {
+        ServiceTier::Default => None,
+        ServiceTier::Fast => Some("priority"),
+        ServiceTier::UltraFast => Some("ultrafast"),
+        ServiceTier::Slow => Some("flex"),
+    }
+}
+
+fn effective_anthropic_cache_control(
+    config_enabled: bool,
+    retention: CacheRetention,
+    model: &str,
+) -> Option<Value> {
+    if !is_anthropic_model(model) {
+        return None;
+    }
+    match retention {
+        CacheRetention::Default => config_enabled.then(|| json!({ "type": "ephemeral" })),
+        CacheRetention::Ephemeral => Some(json!({ "type": "ephemeral" })),
+        CacheRetention::Persistent => Some(json!({ "type": "ephemeral", "ttl": "1h" })),
+    }
+}
+
+/// Inject `OpenRouter` Anthropic prompt-caching breakpoints (`cache_control`) onto the system
+/// prefix message (if present) and onto the last non-empty text message
 /// (faithful to upstream `maybeAddAnthropicCacheControl` in `openai-completions.ts`).
-fn apply_anthropic_cache_control(messages: &mut [Value]) -> bool {
+fn apply_anthropic_cache_control(messages: &mut [Value], cache_control: &Value) -> bool {
     let mut applied = false;
     let mut marked_system_idx: Option<usize> = None;
 
@@ -379,7 +482,7 @@ fn apply_anthropic_cache_control(messages: &mut [Value]) -> bool {
     for (idx, msg) in messages.iter_mut().enumerate() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "system" || role == "developer" {
-            if attach_ephemeral_cache_control_to_message(msg) {
+            if attach_cache_control_to_message(msg, cache_control) {
                 applied = true;
                 marked_system_idx = Some(idx);
                 break;
@@ -399,7 +502,7 @@ fn apply_anthropic_cache_control(messages: &mut [Value]) -> bool {
         if !matches!(role, "user" | "assistant" | "developer" | "tool") {
             continue;
         }
-        if attach_ephemeral_cache_control_to_message(msg) {
+        if attach_cache_control_to_message(msg, cache_control) {
             applied = true;
             break;
         }
@@ -408,7 +511,7 @@ fn apply_anthropic_cache_control(messages: &mut [Value]) -> bool {
     applied
 }
 
-fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
+fn attach_cache_control_to_message(msg: &mut Value, cache_control: &Value) -> bool {
     let Some(obj) = msg.as_object_mut() else {
         return false;
     };
@@ -425,7 +528,7 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
             *content = json!([{
                 "type": "text",
                 "text": text,
-                "cache_control": { "type": "ephemeral" }
+                "cache_control": cache_control.clone(),
             }]);
             true
         }
@@ -441,7 +544,7 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
                         .and_then(Value::as_str)
                         .is_some_and(|text| !text.trim().is_empty());
                     if is_text && has_non_empty_text {
-                        part_obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+                        part_obj.insert("cache_control".to_owned(), cache_control.clone());
                         return true;
                     }
                 }
@@ -459,11 +562,17 @@ fn user_message(text: &str) -> Value {
     })
 }
 
+enum EncodedMessagePart {
+    Text(String),
+    Image(Value),
+}
+
 /// Encode the history, with the `turn_local` contributions next to the last user message.
 fn encode_message_slice(
     messages: &[CanonicalMessage],
     turn_local: &[String],
     strip_thinking_history: bool,
+    images: &mut RequestImages,
     reasoning: &mut StoredReasoning,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     out_messages: &mut Vec<Value>,
@@ -485,19 +594,27 @@ fn encode_message_slice(
                     "system"
                 };
 
-                let mut text_segments: Vec<String> = Vec::new();
+                let mut parts: Vec<EncodedMessagePart> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
-                            text_segments.push(text.clone());
+                            parts.push(EncodedMessagePart::Text(text.clone()));
                         }
                         ContentBlock::ImageRef {
                             blob_ref,
                             media_type,
                         } => {
-                            text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                            if let Some(image) = images.take(idx, block_idx) {
+                                parts.push(EncodedMessagePart::Image(
+                                    image.to_openai_chat_image_url_block(),
+                                ));
+                            } else {
+                                parts.push(EncodedMessagePart::Text(format!(
+                                    "[image_ref: {media_type} {blob_ref}]"
+                                )));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -505,11 +622,12 @@ fn encode_message_slice(
                             label,
                         } => {
                             let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
-                            text_segments
-                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                            parts.push(EncodedMessagePart::Text(format!(
+                                "[artifact: {display_label} ({media_type})]"
+                            )));
                         }
                         ContentBlock::Redacted { reason, .. } => {
-                            text_segments.push(format!("[redacted: {reason}]"));
+                            parts.push(EncodedMessagePart::Text(format!("[redacted: {reason}]")));
                         }
                         ContentBlock::ToolResult(result) => {
                             inline_tool_results.push(result);
@@ -520,10 +638,32 @@ fn encode_message_slice(
                     }
                 }
 
-                if !text_segments.is_empty() || inline_tool_results.is_empty() {
+                if !parts.is_empty() || inline_tool_results.is_empty() {
+                    let plain_text_segments: Option<Vec<&str>> = parts
+                        .iter()
+                        .map(|part| match part {
+                            EncodedMessagePart::Text(text) => Some(text.as_str()),
+                            EncodedMessagePart::Image(_) => None,
+                        })
+                        .collect();
+                    let content = if let Some(segments) = plain_text_segments {
+                        Value::String(segments.join("\n"))
+                    } else {
+                        let wire_parts: Vec<Value> = parts
+                            .into_iter()
+                            .map(|part| match part {
+                                EncodedMessagePart::Text(text) => json!({
+                                    "type": "text",
+                                    "text": text,
+                                }),
+                                EncodedMessagePart::Image(image_block) => image_block,
+                            })
+                            .collect();
+                        Value::Array(wire_parts)
+                    };
                     out_messages.push(json!({
                         "role": role_str,
-                        "content": text_segments.join("\n"),
+                        "content": content,
                     }));
                 }
 

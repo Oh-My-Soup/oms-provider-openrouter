@@ -39,11 +39,14 @@ pub use config::{
     DEFAULT_OPENROUTER_GENERATION_ENDPOINT, DEFAULT_TIMEOUT_MS, DataCollectionPolicy,
     EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator, OPENROUTER_API_FAMILY,
     OpenRouterConfig, OpenRouterProviderPreferences, PROVIDER_ID, PROVIDER_MODULE_ID,
-    PROVIDER_VERSION, ProviderSort, StaticEpochProvider, SystemClock,
+    PROVIDER_VERSION, ProviderSort, RetryPolicy, StaticEpochProvider, SystemClock,
     resolve_openrouter_chat_endpoint, resolve_openrouter_generation_endpoint,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedOpenRouterRequest, InMemoryContributionResolver,
+    ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedOpenRouterRequest,
+    ImageEncodeError, ImagePayloadResolver, InMemoryContributionResolver,
+    InMemoryImagePayloadResolver, MAX_OPENROUTER_STOP_SEQUENCES,
+    OPENROUTER_MAX_REQUEST_IMAGE_BASE64_BYTES, OPENROUTER_MAX_REQUEST_IMAGES,
     build_openrouter_headers, compute_projection_digest, effective_model,
     encode_openrouter_request, encode_openrouter_request_with_options, encode_tool_descriptor,
     encode_tool_outcome,

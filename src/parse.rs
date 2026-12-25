@@ -5,7 +5,7 @@
 
 use oms_contracts::{
     ConnectionEpoch, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, ProviderItemId,
-    ProviderTurnResult, ReplayCompatibilityKey, TurnId,
+    ProviderTurnResult, ReplayCompatibilityKey, TokenUsage, TurnId,
 };
 pub use oms_provider_support::{
     ThinkSplitChunk, ThinkTagStreamSplitter, ThinkingCallback, is_sse_response,
@@ -18,7 +18,10 @@ mod delta;
 mod finish;
 mod stream;
 
-pub(crate) use stream::{OpenRouterFrameParser, parse_openrouter_body_with_store};
+pub(crate) use finish::PendingTurnOutcome;
+pub(crate) use stream::{
+    BodyParseError, OpenRouterFrameParser, StreamEmitState, parse_openrouter_body_uncommitted,
+};
 pub use stream::{
     parse_openrouter_body, parse_openrouter_inline_cost, parse_openrouter_sse_chunks,
     parse_openrouter_stream, parse_openrouter_stream_with_callback,
@@ -80,9 +83,13 @@ pub struct OpenRouterReplayPayload {
 /// canonical [`ProviderTurnResult`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenRouterTurnOutcome {
-    /// Canonical OMS v2 provider turn result.
+    /// Canonical OMS v2 provider turn result (carrying the final reply's context-sized usage).
     pub turn: ProviderTurnResult,
-    /// Authoritative inline cost reported by `OpenRouter` `usage.cost` (including BYOK upstream cost).
+    /// Cumulative token usage billed on earlier discarded benign empty replies retried within this
+    /// turn, kept separate from [`Self::turn`]`::usage` so context-window tracking stays accurate.
+    pub discarded_empty_usage: Option<TokenUsage>,
+    /// Authoritative inline cost reported by `OpenRouter` `usage.cost` (including BYOK upstream
+    /// cost and any discarded benign empty replies within this turn).
     pub inline_cost_usd: Option<f64>,
     /// Upstream provider name reported by `OpenRouter` (`chunk.provider`).
     pub upstream_provider: Option<String>,

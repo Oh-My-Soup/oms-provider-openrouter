@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{CredentialScope, HttpBrokerRequest};
-use oms_provider_support::scrub_error_label;
+use oms_provider_support::{classify_retryable_status, scrub_error_label};
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::{
     config::{EpochSnapshot, OpenRouterConfig, PROVIDER_MODULE_ID},
-    error::{ERROR_FORMAT, OpenRouterError},
+    error::{OpenRouterError, read_openrouter_error, read_openrouter_http_error},
 };
 
 /// Maximum permitted length in bytes for an `OpenRouter` generation ID.
@@ -83,9 +83,7 @@ pub fn build_generation_stats_request(
 
     let base_endpoint = config.resolved_generation_endpoint();
     let mut parsed_url = Url::parse(&base_endpoint).map_err(|error| {
-        OpenRouterError::InvalidConfig(format!(
-            "invalid OpenRouter generation endpoint `{base_endpoint}`: {error}"
-        ))
+        OpenRouterError::InvalidConfig(format!("invalid OpenRouter generation endpoint: {error}"))
     })?;
     parsed_url.set_query(None);
     parsed_url.query_pairs_mut().append_pair("id", validated_id);
@@ -141,9 +139,13 @@ pub fn parse_generation_stats_body(
     })?;
 
     if payload.get("error").is_some_and(|error| !error.is_null()) {
-        let (code, message) =
-            ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter generation query error");
-        return Err(OpenRouterError::ProviderError { code, message });
+        let (code, message, context_overflow) =
+            read_openrouter_error(payload.get("error"), "OpenRouter generation query error");
+        return Err(OpenRouterError::ProviderError {
+            code,
+            message,
+            context_overflow,
+        });
     }
 
     let data = payload.get("data").unwrap_or(&payload);
@@ -222,11 +224,16 @@ pub async fn fetch_generation_stats(
         .map_err(OpenRouterError::Broker)?;
 
     if !(200..300).contains(&http_resp.status) {
-        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
+        let (provider_code, body_excerpt, context_overflow) =
+            read_openrouter_http_error(http_resp.status, &http_resp.body);
         return Err(OpenRouterError::HttpStatus {
             status: http_resp.status,
             provider_code,
             body_excerpt,
+            retryable: !context_overflow
+                && classify_retryable_status(http_resp.status).is_retryable(),
+            retry_after: None,
+            context_overflow,
         });
     }
 
