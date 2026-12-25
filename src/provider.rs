@@ -6,22 +6,21 @@ use std::{
     collections::HashSet,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     BlobRef, ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId,
-    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult,
+    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope,
+    ProviderRequestPlan, ProviderTurnResult,
 };
 use oms_provider_support::{
     ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response,
-    classify_retryable_status, estimate_plan_tokens, evaluate_empty_completion_retry,
-    execute_pre_delta_with_retry,
+    ReplayPayloadStore, ResponseBody, RetryableHttpOutcome, classify_http_response,
+    classify_retryable_status, estimate_plan_tokens, execute_pre_delta_with_retry,
+    is_benign_empty_completion, is_retryable_sdk_error, sleep_or_receiver_closed,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -39,7 +38,7 @@ use crate::{
     generation::{OpenRouterGenerationStats, fetch_generation_stats},
     parse::{
         OpenRouterFrameParser, OpenRouterTurnOutcome, ParseContext, PendingTurnOutcome,
-        ThinkingCallback, parse_openrouter_body_uncommitted,
+        StreamEmitState, ThinkingCallback, parse_openrouter_body_uncommitted,
     },
 };
 
@@ -59,7 +58,6 @@ pub struct OpenRouterProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     thinking_callback: Option<ThinkingCallback>,
     replay_store: Option<Arc<dyn ReplayPayloadStore>>,
-    cancel_signal: CancelSignal,
     /// Payloads whose `reasoning_details` an upstream refused.
     refused_reasoning: Mutex<HashSet<BlobRef>>,
     connection_epoch: AtomicU64,
@@ -82,7 +80,6 @@ impl OpenRouterProvider {
             image_resolver: None,
             thinking_callback: None,
             replay_store: None,
-            cancel_signal: CancelSignal::never(),
             refused_reasoning: Mutex::new(HashSet::new()),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
@@ -126,19 +123,6 @@ impl OpenRouterProvider {
         self
     }
 
-    /// Override the bounded pre-delta [`RetryPolicy`] used for transient HTTP and empty-completion
-    /// retries (`R9`, `R13`).
-    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
-        self.config.retry_policy = retry_policy;
-        self
-    }
-
-    /// Supply a cooperative [`CancelSignal`] checked before attempts and raced against retry waits.
-    pub fn with_cancel_signal(mut self, cancel_signal: CancelSignal) -> Self {
-        self.cancel_signal = cancel_signal;
-        self
-    }
-
     /// Override the initial [`ConnectionEpoch`].
     pub fn with_connection_epoch(self, epoch: ConnectionEpoch) -> Self {
         self.connection_epoch
@@ -155,11 +139,6 @@ impl OpenRouterProvider {
     /// Borrow the provider's immutable configuration.
     pub fn config(&self) -> &OpenRouterConfig {
         &self.config
-    }
-
-    /// Return the provider's active bounded [`RetryPolicy`].
-    pub const fn retry_policy(&self) -> RetryPolicy {
-        self.config.retry_policy
     }
 
     /// Return the provider's active [`ConnectionEpoch`].
@@ -250,7 +229,7 @@ impl OpenRouterProvider {
             .await
     }
 
-    /// Like [`Self::stream_turn_detailed`], applying additive Wave 0 [`ModelRequestOptions`]
+    /// Like [`Self::stream_turn_detailed`], applying additive [`ModelRequestOptions`]
     /// (`ServiceTier`, `CacheRetention`, `SamplingParams`) onto the wire request.
     pub async fn stream_turn_detailed_with_options(
         &self,
@@ -325,12 +304,14 @@ impl OpenRouterProvider {
         encoded: &EncodedOpenRouterRequest,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<OpenRouterTurnOutcome, FailedAttempt> {
+        let cancel = CancelSignal::never();
+        let ack_sent = AtomicBool::new(false);
         let pending = execute_pre_delta_with_retry(
             &self.config.retry_policy,
-            &self.cancel_signal,
+            &cancel,
             self.clock.as_ref(),
-            tokio::time::sleep,
-            |_attempt_num| self.attempt_once(plan, encoded, event_tx),
+            |delay| sleep_or_receiver_closed(delay, event_tx.clone()),
+            |_attempt_num| self.attempt_once(plan, encoded, event_tx, &ack_sent),
         )
         .await
         .map_err(|retry_err| match retry_err {
@@ -345,7 +326,7 @@ impl OpenRouterProvider {
             .await
             .map_err(|error| FailedAttempt {
                 error,
-                has_sent_events: true,
+                emit_state: StreamEmitState::EmittedDelta,
             })
     }
 
@@ -355,7 +336,14 @@ impl OpenRouterProvider {
         plan: &ProviderRequestPlan,
         encoded: &EncodedOpenRouterRequest,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_sent: &AtomicBool,
     ) -> PreDeltaAttemptOutcome<PendingTurnOutcome, FailedAttempt> {
+        if event_tx.is_closed() {
+            return PreDeltaAttemptOutcome::FatalError(FailedAttempt::before_events(
+                OpenRouterError::StreamReceiverClosed,
+            ));
+        }
+
         let request = match self.build_http_request(encoded) {
             Ok(request) => request,
             Err(error) => {
@@ -365,18 +353,17 @@ impl OpenRouterProvider {
         let response = match self.http_broker.execute_http_stream(request).await {
             Ok(response) => response,
             Err(sdk_err) => {
-                return classify_stream_error(OpenRouterError::Broker(sdk_err), false, false);
+                return classify_stream_error(
+                    OpenRouterError::Broker(sdk_err),
+                    StreamEmitState::Pending,
+                );
             }
         };
 
         let status = response.status;
         if !(200..300).contains(&status) {
-            let classification = classify_http_response(
-                status,
-                &response.headers,
-                self.clock.now_unix_ms(),
-                &self.config.retry_policy,
-            );
+            let classification =
+                classify_http_response(status, &response.headers, self.clock.now_unix_ms());
             let body = ResponseBody::new(response).read_error_body().await;
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&body);
             let failed = FailedAttempt::before_events(OpenRouterError::HttpStatus {
@@ -411,11 +398,15 @@ impl OpenRouterProvider {
         };
         let thinking_callback = self.thinking_callback.as_ref();
         let replay_store = self.replay_store.as_deref();
+        let ack_suppressed = ack_sent.load(Ordering::Acquire);
 
         let is_sse = match response.is_sse().await {
             Ok(is_sse) => is_sse,
             Err(sdk_err) => {
-                return classify_stream_error(OpenRouterError::Broker(sdk_err), false, false);
+                return classify_stream_error(
+                    OpenRouterError::Broker(sdk_err),
+                    StreamEmitState::Pending,
+                );
             }
         };
 
@@ -423,7 +414,10 @@ impl OpenRouterProvider {
             let body = match response.read_to_end().await {
                 Ok(body) => body,
                 Err(sdk_err) => {
-                    return classify_stream_error(OpenRouterError::Broker(sdk_err), false, false);
+                    return classify_stream_error(
+                        OpenRouterError::Broker(sdk_err),
+                        StreamEmitState::Pending,
+                    );
                 }
             };
             return match parse_openrouter_body_uncommitted(
@@ -433,15 +427,22 @@ impl OpenRouterProvider {
                 event_tx,
                 thinking_callback,
                 replay_store,
+                ack_suppressed,
             )
             .await
             {
-                Ok(pending) => classify_completed_attempt(pending, &self.config.retry_policy),
-                Err(failure) => classify_stream_error(
-                    failure.error,
-                    failure.emitted_any_delta,
-                    failure.has_sent_events,
-                ),
+                Ok(pending) => {
+                    if pending.emit_state.is_acknowledged() {
+                        ack_sent.store(true, Ordering::Release);
+                    }
+                    classify_completed_attempt(pending)
+                }
+                Err(failure) => {
+                    if failure.emit_state.is_acknowledged() {
+                        ack_sent.store(true, Ordering::Release);
+                    }
+                    classify_stream_error(failure.error, failure.emit_state)
+                }
             };
         }
 
@@ -451,6 +452,7 @@ impl OpenRouterProvider {
             event_tx,
             thinking_callback,
             replay_store,
+            ack_suppressed,
         );
         let mut frames = response.into_frames();
         loop {
@@ -459,24 +461,33 @@ impl OpenRouterProvider {
                 Ok(None) => Ok(true),
                 Err(error) => Err(error.into()),
             };
+            if parser.emit_state().is_acknowledged() {
+                ack_sent.store(true, Ordering::Release);
+            }
             match is_done {
                 Ok(false) => {}
                 Ok(true) => break,
                 Err(error) => {
-                    return classify_stream_error(
-                        error,
-                        parser.emitted_any_delta(),
-                        parser.has_sent_events(),
-                    );
+                    return classify_stream_error(error, parser.emit_state());
                 }
             }
         }
         match parser.finish_uncommitted(frames.comments_seen()).await {
-            Ok(pending) => classify_completed_attempt(pending, &self.config.retry_policy),
-            Err(error) => PreDeltaAttemptOutcome::FatalError(FailedAttempt {
-                error,
-                has_sent_events: true,
-            }),
+            Ok(pending) => {
+                if pending.emit_state.is_acknowledged() {
+                    ack_sent.store(true, Ordering::Release);
+                }
+                classify_completed_attempt(pending)
+            }
+            Err(failure) => {
+                if failure.emit_state.is_acknowledged() {
+                    ack_sent.store(true, Ordering::Release);
+                }
+                PreDeltaAttemptOutcome::FatalError(FailedAttempt {
+                    error: failure.error,
+                    emit_state: failure.emit_state,
+                })
+            }
         }
     }
 
@@ -493,7 +504,7 @@ impl OpenRouterProvider {
 
     /// Execute a streaming `OpenRouter` turn with [`ModelRequestOptions`], returning the strongly
     /// typed [`OpenRouterError`].
-    pub async fn stream_turn_typed_with_options(
+    pub async fn stream_turn_with_options_typed(
         &self,
         plan: ProviderRequestPlan,
         options: ModelRequestOptions,
@@ -530,11 +541,10 @@ impl Provider for OpenRouterProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_typed_with_options(plan, options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }
@@ -542,19 +552,11 @@ impl Provider for OpenRouterProvider {
 
 fn classify_completed_attempt(
     pending: PendingTurnOutcome,
-    policy: &RetryPolicy,
 ) -> PreDeltaAttemptOutcome<PendingTurnOutcome, FailedAttempt> {
-    let decision = evaluate_empty_completion_retry(
-        &pending.outcome.turn,
-        pending.emitted_any_delta,
-        0,
-        Duration::ZERO,
-        policy,
-        0.0,
-    );
-    if decision.should_retry() {
+    let emitted_any_delta = pending.emit_state.emitted_any_delta();
+    if is_benign_empty_completion(&pending.outcome.turn, emitted_any_delta) {
         PreDeltaAttemptOutcome::EmptyCompletion {
-            emitted_any_delta: pending.emitted_any_delta,
+            emitted_any_delta,
             result: pending,
         }
     } else {
@@ -564,26 +566,41 @@ fn classify_completed_attempt(
 
 fn classify_stream_error(
     error: OpenRouterError,
-    emitted_any_delta: bool,
-    has_sent_events: bool,
+    emit_state: StreamEmitState,
 ) -> PreDeltaAttemptOutcome<PendingTurnOutcome, FailedAttempt> {
-    let is_transient = match &error {
-        OpenRouterError::Broker(SdkError::TimedOut(_)) => true,
-        OpenRouterError::ProviderError { code, .. } => code
-            .as_deref()
-            .and_then(|raw| raw.trim().parse::<u16>().ok())
-            .is_some_and(|status| classify_retryable_status(status).is_retryable()),
-        _ => false,
+    let (is_transient, retry_after) = match &error {
+        OpenRouterError::Broker(sdk_err) => {
+            let retry_after = match sdk_err {
+                SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+                _ => None,
+            };
+            (is_retryable_sdk_error(sdk_err), retry_after)
+        }
+        OpenRouterError::ProviderError { code, .. } => (
+            code.as_deref()
+                .and_then(|raw| raw.trim().parse::<u16>().ok())
+                .is_some_and(|status| classify_retryable_status(status).is_retryable()),
+            None,
+        ),
+        OpenRouterError::MalformedNativeCorrelation { .. }
+        | OpenRouterError::IdOverflow(_)
+        | OpenRouterError::InvalidConfig(_)
+        | OpenRouterError::InvalidGenerationId(_)
+        | OpenRouterError::HttpStatus { .. }
+        | OpenRouterError::MalformedResponse(_)
+        | OpenRouterError::UnresolvedContribution(_)
+        | OpenRouterError::ReplayIntegrity(_)
+        | OpenRouterError::ImageEncode(_)
+        | OpenRouterError::Json(_)
+        | OpenRouterError::StreamReceiverClosed
+        | OpenRouterError::Contract(_) => (false, None),
     };
-    let failed = FailedAttempt {
-        error,
-        has_sent_events,
-    };
+    let failed = FailedAttempt { error, emit_state };
     if is_transient {
         PreDeltaAttemptOutcome::RetryableError {
             error: failed,
-            emitted_any_delta,
-            retry_after: None,
+            emitted_any_delta: emit_state.emitted_any_delta(),
+            retry_after,
         }
     } else {
         PreDeltaAttemptOutcome::FatalError(failed)
@@ -593,14 +610,14 @@ fn classify_stream_error(
 /// Error of one request.
 struct FailedAttempt {
     error: OpenRouterError,
-    has_sent_events: bool,
+    emit_state: StreamEmitState,
 }
 
 impl FailedAttempt {
     const fn before_events(error: OpenRouterError) -> Self {
         Self {
             error,
-            has_sent_events: false,
+            emit_state: StreamEmitState::Pending,
         }
     }
 
@@ -609,7 +626,7 @@ impl FailedAttempt {
     /// The message is often only `Provider returned error`, so the status decides. After a
     /// keep-alive the status is already sent, and the error is a frame of the stream.
     fn can_be_refused_reasoning(&self) -> bool {
-        !self.has_sent_events
+        !self.emit_state.is_acknowledged()
             && match &self.error {
                 OpenRouterError::HttpStatus { status, .. } => matches!(status, 400 | 404),
                 OpenRouterError::ProviderError { code, .. } => {

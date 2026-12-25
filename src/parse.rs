@@ -19,7 +19,9 @@ mod finish;
 mod stream;
 
 pub(crate) use finish::PendingTurnOutcome;
-pub(crate) use stream::{OpenRouterFrameParser, parse_openrouter_body_uncommitted};
+pub(crate) use stream::{
+    OpenRouterFrameParser, StreamEmitState, parse_openrouter_body_uncommitted,
+};
 pub use stream::{
     parse_openrouter_body, parse_openrouter_inline_cost, parse_openrouter_sse_chunks,
     parse_openrouter_stream, parse_openrouter_stream_with_callback,

@@ -1,11 +1,13 @@
-//! Behavior-named Wave 1A regression tests for `oms-provider-openrouter`:
+//! Behavior-named regression tests for `oms-provider-openrouter`:
 //! - Shared pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`)
 //!   with `Retry-After` / `retry-after-ms` and `ScopedHttpCredentialBroker` + `RedirectPolicy::DenyAll`
 //! - Non-retry invariant once any assistant output delta is emitted (`R9`, `R13`)
 //! - Safe benign empty-completion retry via `evaluate_empty_completion_retry`
-//! - Real multimodal `ImageRef` OpenAI-compatible `image_url` data URI encoding + fail-closed
-//!   validation (invalid MIME, oversized, empty, missing, tampered digest)
-//! - Wave 0 `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) via
+//! - Immediate `RequestAcknowledged` delivery on first data chunk (surviving pre-delta failures)
+//! - Real multimodal `ImageRef` OpenAI-compatible `image_url` data URI encoding, placeholder
+//!   fallback when no resolver is configured, and fail-closed validation (invalid MIME, oversized,
+//!   empty, missing, tampered digest)
+//! - `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) via
 //!   `Provider::stream_turn_with_options`
 
 #![forbid(unsafe_code)]
@@ -24,8 +26,8 @@ use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
     ContentBlock, ContentDigest, HttpBrokerRequest, HttpBrokerResponse, MessageRole,
     ModelRequestOptions, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier,
-    SessionId, TurnId,
+    ProviderRequestEnvelope, ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams,
+    SecretHandleId, ServiceTier, SessionId, TurnId,
 };
 use oms_provider_openrouter::{
     EncodeOptions, FixedClock, ImageEncodeError, InMemoryImagePayloadResolver, ModelProvider,
@@ -33,7 +35,7 @@ use oms_provider_openrouter::{
     ProviderSort, RetryPolicy, encode_openrouter_request_with_options,
 };
 use oms_provider_support::media::{MAX_INLINE_IMAGE_BYTES, encode_base64};
-use oms_sdk::{CancelSignal, HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
     StreamingLiteralRedactor, canonical_origin,
@@ -117,7 +119,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker
         .register_secret(
             BrokerSecretEntry::new(handle.clone(), secret_literal, vec![origin], allowed_paths)
@@ -156,8 +159,8 @@ fn make_plan(model: &str, messages: Vec<CanonicalMessage>) -> ProviderRequestPla
         projection_constraints: None,
         cache_routing_key: None,
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-wave1a").expect("domain"),
-        plan_digest: ContentDigest::sha256_of(b"plan-wave1a"),
+        authorization_domain: AuthorizationDomain::new("domain-openrouter-retry").expect("domain"),
+        plan_digest: ContentDigest::sha256_of(b"plan-openrouter-retry"),
     }
 }
 
@@ -553,10 +556,8 @@ async fn pre_delta_retry_covers_remaining_transient_statuses_and_cancellation() 
     assert_eq!(broker.attempts(), 6);
     assert_eq!(turn.finish_reason, ProviderFinishReason::Stop);
 
-    // Pre-cancelled signal aborts before sending any HTTP request.
+    // Closed event receiver aborts before sending any HTTP request.
     let cancel_broker = Arc::new(HeaderAwareScriptedBroker::default());
-    let (cancel_tx, cancel_signal) = CancelSignal::channel();
-    cancel_tx.send(true).expect("signal cancel");
     let cancel_provider = OpenRouterProvider::new(
         OpenRouterConfig::new(
             "openai/gpt-4o",
@@ -565,19 +566,105 @@ async fn pre_delta_retry_covers_remaining_transient_statuses_and_cancellation() 
         ),
         Arc::clone(&cancel_broker) as Arc<dyn HttpCredentialBroker>,
     )
-    .expect("provider")
-    .with_cancel_signal(cancel_signal);
+    .expect("provider");
 
-    let (tx, _rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel(8);
+    drop(rx);
     let err = cancel_provider
         .stream_turn_typed(plan, tx)
         .await
-        .expect_err("cancelled turn must fail immediately");
-    assert!(matches!(
-        err,
-        OpenRouterError::Broker(SdkError::Cancelled(_))
-    ));
+        .expect_err("closed event receiver must fail immediately");
+    assert_eq!(err, OpenRouterError::StreamReceiverClosed);
     assert_eq!(cancel_broker.attempts(), 0);
+}
+
+#[tokio::test]
+async fn request_acknowledged_survives_pre_delta_stream_error_and_malformed_tool_call() {
+    let plan = make_plan(
+        "openai/gpt-4o",
+        vec![user_message(
+            1,
+            vec![ContentBlock::Text {
+                text: "Verify RequestAcknowledged on pre-delta failures".to_owned(),
+            }],
+        )],
+    );
+
+    // Case 1: Empty first chunk followed by a non-retryable in-band error frame.
+    let err_broker = Arc::new(HeaderAwareScriptedBroker::default());
+    err_broker.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"id\":\"gen-ack-err\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"error\":{\"code\":402,\"message\":\"Insufficient credits\"}}\n\n",
+        ],
+    );
+    let err_provider = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-ack-err").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&err_broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx, rx) = mpsc::channel(16);
+    let err = err_provider
+        .stream_turn_typed(plan.clone(), tx)
+        .await
+        .expect_err("402 mid-stream error must fail");
+    assert!(matches!(err, OpenRouterError::ProviderError { .. }));
+    let events = drain_events(rx).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::RequestAcknowledged { response_id, .. } => Some(response_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![Some("gen-ack-err".to_owned())]
+    );
+
+    // Case 2: Finished reply with a tool call missing both native ID and arguments.
+    let tool_broker = Arc::new(HeaderAwareScriptedBroker::default());
+    tool_broker.push_response(
+        200,
+        &[("content-type", "text/event-stream")],
+        &[
+            b"data: {\"id\":\"gen-ack-bad-call\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            b"data: [DONE]\n\n",
+        ],
+    );
+    let tool_provider = OpenRouterProvider::new(
+        OpenRouterConfig::new(
+            "openai/gpt-4o",
+            ProviderAccountAffinity::new("acct-ack-tool").expect("acct"),
+            SecretHandleId::new("openrouter-api-key").expect("handle"),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&tool_broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .expect("provider");
+    let (tx, rx) = mpsc::channel(16);
+    let err = tool_provider
+        .stream_turn_typed(plan, tx)
+        .await
+        .expect_err("malformed tool call without native ID must fail");
+    assert!(err.is_malformed_native_correlation());
+    let events = drain_events(rx).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::RequestAcknowledged { response_id, .. } => Some(response_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![Some("gen-ack-bad-call".to_owned())]
+    );
 }
 
 // ============================================================================
@@ -693,11 +780,11 @@ async fn pre_delta_in_band_sse_overloaded_error_retries_cleanly() {
             "anthropic/claude-3.5-sonnet",
             ProviderAccountAffinity::new("acct-inband").expect("acct"),
             SecretHandleId::new("openrouter-api-key").expect("handle"),
-        ),
+        )
+        .with_retry_policy(fast_retry_policy(3, 0)),
         Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
     )
-    .expect("provider")
-    .with_retry_policy(fast_retry_policy(3, 0));
+    .expect("provider");
 
     let plan = make_plan(
         "anthropic/claude-3.5-sonnet",
@@ -817,6 +904,7 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
             text: "Actual response".to_owned(),
         }]
     );
+    // First attempt emits RequestAcknowledged immediately; retry suppresses duplicate ack.
     let ack_ids: Vec<Option<String>> = events
         .iter()
         .filter_map(|event| match event {
@@ -824,7 +912,7 @@ async fn benign_empty_completion_retries_without_duplicate_terminal_events() {
             _ => None,
         })
         .collect();
-    assert_eq!(ack_ids, vec![Some("gen-answer".to_owned())]);
+    assert_eq!(ack_ids, vec![Some("gen-empty".to_owned())]);
     assert_eq!(
         events
             .iter()
@@ -1056,9 +1144,8 @@ async fn multimodal_image_ref_encodes_native_openai_image_url_data_uri_over_http
 
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload".to_vec();
     let jpeg_bytes = b"\xff\xd8\xff\xe0fake-jpeg-payload".to_vec();
-    let png_digest = ContentDigest::sha256_of(&png_bytes);
-    let png_ref = BlobRef::new(format!("blob:sha256:{}", png_digest.as_hex())).expect("png ref");
-    let jpeg_ref = BlobRef::new("blob:jpeg-photo").expect("jpeg ref");
+    let png_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png_bytes));
+    let jpeg_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&jpeg_bytes));
 
     let mut image_resolver = InMemoryImagePayloadResolver::new();
     image_resolver.insert(png_ref.clone(), png_bytes.clone());
@@ -1202,14 +1289,6 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
             ),
             "expected UnsupportedMediaType for {bad_mime:?}, got {err:?}"
         );
-        // Also fails closed with UnsupportedMediaType when no resolver is attached.
-        let err_no_res =
-            encode_openrouter_request_with_options(&config, &plan, &EncodeOptions::new(1))
-                .expect_err("disallowed MIME without resolver must fail closed");
-        assert!(matches!(
-            err_no_res,
-            OpenRouterError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-        ));
     }
 
     // 2. Oversized payload (> 20 MiB) rejected fail-closed.
@@ -1252,13 +1331,14 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
         ))
     ));
 
-    // 4. Missing payload (both missing from resolver and no resolver configured) rejected fail-closed.
+    // 4. Missing payload fails closed when a resolver is configured, while omitting the resolver
+    //    preserves placeholder text for backwards compatibility across merge order (GV-63).
     let missing_plan = make_plan(
         "openai/gpt-4o",
         vec![user_message(
             1,
             vec![ContentBlock::ImageRef {
-                blob_ref: missing_ref,
+                blob_ref: missing_ref.clone(),
                 media_type: "image/png".to_owned(),
             }],
         )],
@@ -1269,12 +1349,13 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
             ImageEncodeError::MissingPayload { .. }
         ))
     ));
-    assert!(matches!(
-        encode_openrouter_request_with_options(&config, &missing_plan, &EncodeOptions::new(1)),
-        Err(OpenRouterError::ImageEncode(
-            ImageEncodeError::MissingPayload { .. }
-        ))
-    ));
+    let fallback_encoded =
+        encode_openrouter_request_with_options(&config, &missing_plan, &EncodeOptions::new(1))
+            .expect("missing resolver keeps placeholder text");
+    assert_eq!(
+        fallback_encoded.body["messages"][0]["content"],
+        format!("[image_ref: image/png {missing_ref}]")
+    );
 
     // 5. Tampered content-addressed SHA-256 image rejected fail-closed.
     let tampered_plan = make_plan(
@@ -1296,7 +1377,7 @@ fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_and_tampered_payl
 }
 
 // ============================================================================
-// 5. Wave 0 `ModelRequestOptions` via `Provider::stream_turn_with_options`
+// 5. `ModelRequestOptions` via `Provider::stream_turn_with_options`
 // ============================================================================
 
 #[tokio::test]
@@ -1349,7 +1430,7 @@ async fn stream_turn_with_options_encodes_sampling_service_tier_and_cache_retent
         vec![user_message(
             1,
             vec![ContentBlock::Text {
-                text: "Explain Wave 0 options".to_owned(),
+                text: "Explain request options".to_owned(),
             }],
         )],
     );
@@ -1373,18 +1454,26 @@ async fn stream_turn_with_options_encodes_sampling_service_tier_and_cache_retent
         .expect("sampling");
 
     let (tx, _rx) = mpsc::channel(16);
-    ModelProvider::stream_turn_with_options(&provider, claude_plan.clone(), fast_persistent, tx)
-        .await
-        .expect("call 1 succeeds");
+    ModelProvider::stream_turn_with_options(
+        &provider,
+        ProviderRequestEnvelope::new(claude_plan.clone(), fast_persistent),
+        tx,
+    )
+    .await
+    .expect("call 1 succeeds");
 
     // Call 2: Anthropic model + Slow + Ephemeral cache.
     let slow_ephemeral = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Slow)
         .with_cache_retention(CacheRetention::Ephemeral);
     let (tx, _rx) = mpsc::channel(16);
-    ModelProvider::stream_turn_with_options(&provider, claude_plan.clone(), slow_ephemeral, tx)
-        .await
-        .expect("call 2 succeeds");
+    ModelProvider::stream_turn_with_options(
+        &provider,
+        ProviderRequestEnvelope::new(claude_plan.clone(), slow_ephemeral),
+        tx,
+    )
+    .await
+    .expect("call 2 succeeds");
 
     // Call 3: Non-Anthropic model + UltraFast + Persistent cache (must not inject Anthropic cache_control).
     let gpt_plan = make_plan(
@@ -1400,9 +1489,13 @@ async fn stream_turn_with_options_encodes_sampling_service_tier_and_cache_retent
         .with_service_tier(ServiceTier::UltraFast)
         .with_cache_retention(CacheRetention::Persistent);
     let (tx, _rx) = mpsc::channel(16);
-    ModelProvider::stream_turn_with_options(&provider, gpt_plan, ultra_fast_persistent, tx)
-        .await
-        .expect("call 3 succeeds");
+    ModelProvider::stream_turn_with_options(
+        &provider,
+        ProviderRequestEnvelope::new(gpt_plan, ultra_fast_persistent),
+        tx,
+    )
+    .await
+    .expect("call 3 succeeds");
 
     // Call 4: Backwards-compatible `Provider::stream_turn` preserves config defaults untouched.
     let (tx, _rx) = mpsc::channel(16);
@@ -1415,18 +1508,19 @@ async fn stream_turn_with_options_encodes_sampling_service_tier_and_cache_retent
     let bodies = captured_bodies.lock().expect("lock");
     assert_eq!(bodies.len(), 4);
 
-    // Verify Call 1 wire JSON.
+    // Verify Call 1 wire JSON (`service_tier: "priority"`, `provider.sort` preserved).
     let req1 = &bodies[0];
     assert_eq!(req1["temperature"], json!(0.35));
     assert_eq!(req1["top_p"], json!(0.9));
     assert_eq!(req1["top_k"], json!(40));
     assert_eq!(req1["max_tokens"], json!(2048));
     assert_eq!(req1["stop"], json!(["STOP", "\n\n"]));
+    assert_eq!(req1["service_tier"], json!("priority"));
     assert_eq!(
         req1["provider"],
         json!({
             "order": ["Anthropic", "Amazon Bedrock"],
-            "sort": "latency",
+            "sort": "throughput",
         })
     );
     assert_eq!(
@@ -1438,35 +1532,77 @@ async fn stream_turn_with_options_encodes_sampling_service_tier_and_cache_retent
         json!({ "type": "ephemeral", "ttl": "1h" })
     );
 
-    // Verify Call 2 wire JSON.
+    // Verify Call 2 wire JSON (`service_tier: "flex"`, `provider.sort` preserved).
     let req2 = &bodies[1];
     assert!(req2.get("temperature").is_none());
     assert!(req2.get("top_p").is_none());
     assert!(req2.get("top_k").is_none());
     assert!(req2.get("stop").is_none());
     assert_eq!(req2["max_tokens"], json!(512));
-    assert_eq!(req2["provider"]["sort"], json!("price"));
+    assert_eq!(req2["service_tier"], json!("flex"));
+    assert_eq!(req2["provider"]["sort"], json!("throughput"));
     assert_eq!(
         req2["messages"][0]["content"][0]["cache_control"],
         json!({ "type": "ephemeral" })
     );
 
-    // Verify Call 3 wire JSON (non-Anthropic model gets provider.sort="latency", no Anthropic cache_control).
+    // Verify Call 3 wire JSON (non-Anthropic model gets `service_tier: "ultrafast"`, no cache_control).
     let req3 = &bodies[2];
-    assert_eq!(req3["provider"]["sort"], json!("latency"));
+    assert_eq!(req3["service_tier"], json!("ultrafast"));
+    assert_eq!(req3["provider"]["sort"], json!("throughput"));
     assert!(req3["messages"][0]["content"].is_string());
     assert!(req3["messages"][1]["content"].is_string());
 
-    // Verify Call 4 wire JSON (legacy `stream_turn` preserves config defaults verbatim).
+    // Verify Call 4 wire JSON (legacy `stream_turn` omits `service_tier` and preserves config defaults).
     let req4 = &bodies[3];
     assert!(req4.get("temperature").is_none());
     assert!(req4.get("top_p").is_none());
     assert!(req4.get("top_k").is_none());
     assert!(req4.get("stop").is_none());
+    assert!(req4.get("service_tier").is_none());
     assert_eq!(req4["max_tokens"], json!(512));
     assert_eq!(req4["provider"]["sort"], json!("throughput"));
     assert!(req4["messages"][0]["content"].is_string());
     assert!(req4["messages"][1]["content"].is_string());
+}
+
+#[test]
+fn openrouter_rejects_more_than_four_stop_sequences() {
+    let config = OpenRouterConfig::new(
+        "openai/gpt-4o",
+        ProviderAccountAffinity::new("acct-stops").expect("acct"),
+        SecretHandleId::new("openrouter-api-key").expect("handle"),
+    );
+    let plan = make_plan(
+        "openai/gpt-4o",
+        vec![user_message(
+            1,
+            vec![ContentBlock::Text {
+                text: "Too many stops".to_owned(),
+            }],
+        )],
+    );
+    let sampling = SamplingParams::new()
+        .with_stop_sequences(vec![
+            "s1".to_owned(),
+            "s2".to_owned(),
+            "s3".to_owned(),
+            "s4".to_owned(),
+            "s5".to_owned(),
+        ])
+        .expect("contract allows up to 16");
+    let opts = ModelRequestOptions::new()
+        .with_sampling(sampling)
+        .expect("valid contract options");
+
+    let err = encode_openrouter_request_with_options(
+        &config,
+        &plan,
+        &EncodeOptions::new(1).with_request_options(&opts),
+    )
+    .expect_err("OpenRouter accepts at most 4 stop sequences");
+    assert!(matches!(err, OpenRouterError::InvalidConfig(_)));
+    assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
 }
 
 #[test]

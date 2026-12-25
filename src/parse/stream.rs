@@ -37,17 +37,16 @@ pub(super) enum ReplyEnd {
     OnlyDoneMarker,
 }
 
-/// Failure while parsing a non-streaming JSON response body, tracking whether any events or
-/// assistant output deltas were already forwarded downstream.
+/// Failure while parsing a non-streaming JSON response body, tracking downstream emission progress
+/// (`CS-83`).
 pub(crate) struct BodyParseError {
     pub(crate) error: OpenRouterError,
-    pub(crate) emitted_any_delta: bool,
-    pub(crate) has_sent_events: bool,
+    pub(crate) emit_state: StreamEmitState,
 }
 
-/// Emission progress of one response attempt for pre-delta retry safety (`R9`, `R13`).
+/// Emission progress of one response attempt for pre-delta retry safety (`R9`, `R13`, `CS-83`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StreamEmitState {
+pub(crate) enum StreamEmitState {
     #[default]
     Pending,
     Acknowledged,
@@ -55,11 +54,11 @@ pub(super) enum StreamEmitState {
 }
 
 impl StreamEmitState {
-    pub(super) const fn is_acknowledged(self) -> bool {
+    pub(crate) const fn is_acknowledged(self) -> bool {
         !matches!(self, Self::Pending)
     }
 
-    pub(super) const fn emitted_any_delta(self) -> bool {
+    pub(crate) const fn emitted_any_delta(self) -> bool {
         matches!(self, Self::EmittedDelta)
     }
 }
@@ -67,6 +66,8 @@ impl StreamEmitState {
 #[derive(Debug, Default)]
 pub(super) struct OpenRouterStreamAccumulator {
     pub(super) emit_state: StreamEmitState,
+    /// When `true`, an earlier attempt of this turn already emitted `RequestAcknowledged`.
+    pub(super) ack_suppressed: bool,
     pub(super) response_id: Option<String>,
     /// Model that answered, which is another one than requested after a fallback.
     pub(super) response_model: Option<String>,
@@ -101,7 +102,7 @@ where
     I: IntoIterator<Item = &'a [u8]>,
 {
     let mut decoder = SseDecoder::new();
-    let mut parser = OpenRouterFrameParser::new(ctx, id_alloc, event_tx, thinking_cb, None);
+    let mut parser = OpenRouterFrameParser::new(ctx, id_alloc, event_tx, thinking_cb, None, false);
 
     for chunk in chunks {
         decoder.push(chunk);
@@ -138,6 +139,7 @@ impl<'a> OpenRouterFrameParser<'a> {
         event_tx: &'a mpsc::Sender<ProviderEvent>,
         thinking_cb: Option<&'a ThinkingCallback>,
         replay_store: Option<&'a dyn ReplayPayloadStore>,
+        ack_suppressed: bool,
     ) -> Self {
         Self {
             ctx,
@@ -145,7 +147,10 @@ impl<'a> OpenRouterFrameParser<'a> {
             event_tx,
             thinking_cb,
             replay_store,
-            acc: OpenRouterStreamAccumulator::default(),
+            acc: OpenRouterStreamAccumulator {
+                ack_suppressed,
+                ..OpenRouterStreamAccumulator::default()
+            },
             is_done: false,
         }
     }
@@ -164,14 +169,9 @@ impl<'a> OpenRouterFrameParser<'a> {
         Ok(self.is_done)
     }
 
-    /// Whether the reply has sent any events downstream.
-    pub(crate) const fn has_sent_events(&self) -> bool {
-        self.acc.emit_state.is_acknowledged()
-    }
-
-    /// Whether the reply has emitted any assistant output delta (`R9`, `R13`).
-    pub(crate) const fn emitted_any_delta(&self) -> bool {
-        self.acc.emit_state.emitted_any_delta()
+    /// Current downstream emission progress of this attempt (`CS-83`).
+    pub(crate) const fn emit_state(&self) -> StreamEmitState {
+        self.acc.emit_state
     }
 
     /// End the reply without emitting terminal events yet, allowing safe pre-delta empty-completion
@@ -179,18 +179,24 @@ impl<'a> OpenRouterFrameParser<'a> {
     pub(crate) async fn finish_uncommitted(
         mut self,
         keepalive_comments_seen: usize,
-    ) -> Result<PendingTurnOutcome, OpenRouterError> {
+    ) -> Result<PendingTurnOutcome, BodyParseError> {
         self.acc.keepalive_comments_seen = keepalive_comments_seen;
         if !self.acc.seen_any_frame {
-            return Err(OpenRouterError::MalformedResponse(
-                "OpenRouter SSE stream contained zero data frames".to_owned(),
-            ));
+            return Err(BodyParseError {
+                error: OpenRouterError::MalformedResponse(
+                    "OpenRouter SSE stream contained zero data frames".to_owned(),
+                ),
+                emit_state: self.acc.emit_state,
+            });
         }
         if !self.is_done && self.acc.finish_reason_raw.is_none() {
-            return Err(OpenRouterError::MalformedResponse(
-                "OpenRouter SSE stream ended before a finish reason, so the reply is incomplete"
-                    .to_owned(),
-            ));
+            return Err(BodyParseError {
+                error: OpenRouterError::MalformedResponse(
+                    "OpenRouter SSE stream ended before a finish reason, so the reply is incomplete"
+                        .to_owned(),
+                ),
+                emit_state: self.acc.emit_state,
+            });
         }
         finalize_openrouter_turn_uncommitted(
             self.acc,
@@ -209,7 +215,8 @@ impl<'a> OpenRouterFrameParser<'a> {
     ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
         let event_tx = self.event_tx;
         self.finish_uncommitted(keepalive_comments_seen)
-            .await?
+            .await
+            .map_err(|failure| failure.error)?
             .commit(event_tx)
             .await
     }
@@ -244,11 +251,19 @@ pub async fn parse_openrouter_body(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<OpenRouterTurnOutcome, OpenRouterError> {
-    parse_openrouter_body_uncommitted(json_bytes, ctx, id_alloc, event_tx, thinking_cb, None)
-        .await
-        .map_err(|failure| failure.error)?
-        .commit(event_tx)
-        .await
+    parse_openrouter_body_uncommitted(
+        json_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        thinking_cb,
+        None,
+        false,
+    )
+    .await
+    .map_err(|failure| failure.error)?
+    .commit(event_tx)
+    .await
 }
 
 /// Like [`parse_openrouter_body`], keeping the replay payload in `replay_store` and deferring
@@ -260,13 +275,13 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    ack_suppressed: bool,
 ) -> Result<PendingTurnOutcome, BodyParseError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| BodyParseError {
         error: OpenRouterError::MalformedResponse(format!(
             "invalid OpenRouter JSON response body: {error}"
         )),
-        emitted_any_delta: false,
-        has_sent_events: false,
+        emit_state: StreamEmitState::Pending,
     })?;
 
     if !payload.is_object() {
@@ -274,8 +289,7 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
             error: OpenRouterError::MalformedResponse(
                 "expected top-level JSON object for OpenRouter body".to_owned(),
             ),
-            emitted_any_delta: false,
-            has_sent_events: false,
+            emit_state: StreamEmitState::Pending,
         });
     }
 
@@ -283,13 +297,13 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
         let (code, message) = ERROR_FORMAT.read_error(payload.get("error"), "OpenRouter API error");
         return Err(BodyParseError {
             error: OpenRouterError::ProviderError { code, message },
-            emitted_any_delta: false,
-            has_sent_events: false,
+            emit_state: StreamEmitState::Pending,
         });
     }
 
     let mut acc = OpenRouterStreamAccumulator {
         seen_any_frame: true,
+        ack_suppressed,
         ..OpenRouterStreamAccumulator::default()
     };
 
@@ -298,19 +312,10 @@ pub(crate) async fn parse_openrouter_body_uncommitted(
     {
         return Err(BodyParseError {
             error,
-            emitted_any_delta: acc.emit_state.emitted_any_delta(),
-            has_sent_events: acc.emit_state.is_acknowledged(),
+            emit_state: acc.emit_state,
         });
     }
-    let emitted_any_delta = acc.emit_state.emitted_any_delta();
-    let has_sent_events = acc.emit_state.is_acknowledged();
-    finalize_openrouter_turn_uncommitted(acc, ctx, event_tx, thinking_cb, replay_store)
-        .await
-        .map_err(|error| BodyParseError {
-            error,
-            emitted_any_delta,
-            has_sent_events: has_sent_events || emitted_any_delta,
-        })
+    finalize_openrouter_turn_uncommitted(acc, ctx, event_tx, thinking_cb, replay_store).await
 }
 
 async fn process_sse_frame(
@@ -384,6 +389,10 @@ async fn ingest_chunk_object(
             acc.upstream_provider = Some(provider_name.to_owned());
         }
     }
+
+    // Emit the first `RequestAcknowledged` as soon as a valid non-error response chunk arrives
+    // so pre-delta failures or cancellations never lose acknowledgement in the runtime journal.
+    ensure_acknowledged(acc, ctx, event_tx).await?;
 
     if let Some(usage_val) = payload.get("usage") {
         if let Some(usage) = parse_chat_token_usage(usage_val) {
@@ -524,21 +533,23 @@ pub(super) async fn emit_tool_args_delta(
     .await
 }
 
-async fn ensure_acknowledged(
+pub(super) async fn ensure_acknowledged(
     acc: &mut OpenRouterStreamAccumulator,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<(), OpenRouterError> {
     if !acc.emit_state.is_acknowledged() {
         acc.emit_state = StreamEmitState::Acknowledged;
-        send_event(
-            event_tx,
-            ProviderEvent::RequestAcknowledged {
-                response_id: acc.response_id.clone(),
-                acknowledged_at_unix_ms: ctx.now_unix_ms,
-            },
-        )
-        .await?;
+        if !acc.ack_suppressed {
+            send_event(
+                event_tx,
+                ProviderEvent::RequestAcknowledged {
+                    response_id: acc.response_id.clone(),
+                    acknowledged_at_unix_ms: ctx.now_unix_ms,
+                },
+            )
+            .await?;
+        }
     }
     Ok(())
 }

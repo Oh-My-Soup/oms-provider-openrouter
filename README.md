@@ -17,9 +17,12 @@ Select it with `--provider openrouter`. The default model is `anthropic/claude-s
 
 ## Behavior
 
-- Replies are streamed as they arrive. `timeout_ms` limits the time without new data.
+- Replies are streamed as they arrive. `timeout_ms` limits the wait for each attempt without new data; request timeouts are not retried.
+- Before any assistant output delta is emitted, transient HTTP failures (`408`, `424`, `429`, `500`, `502`, `503`, `504`, `529`), mid-stream retryable SSE error frames, pre-delta disconnects, and benign empty completions are retried under `OpenRouterConfig::retry_policy`.
+- Canonical `ImageRef` blocks in user messages are resolved via `ImagePayloadResolver` into OpenAI-compatible `image_url` data URIs, falling back to `[image_ref: ...]` placeholder text when no resolver is configured.
+- `ModelRequestOptions` maps `ServiceTier` onto OpenRouter's `service_tier` parameter (`priority`, `ultrafast`, `flex`), forwards sampling parameters (`temperature`, `top_p`, `top_k`, `max_tokens`, and up to 4 `stop` sequences), and maps `CacheRetention` onto Anthropic `cache_control` breakpoints for `anthropic/*` models.
 - `reasoning_details` are stored with the session and sent back unchanged to the same endpoint, account and model. Claude models share them, but only while the tools and all content before the reply stay the same. Reasoning from a fallback model is not sent back. Behind a router such as `openrouter/auto`, only the reasoning of the model that answered last is sent.
-- If a request with `reasoning_details` is refused with status 400 or 404, it is sent once more without them.
+- If a request with `reasoning_details` is refused with status 400 or 404 before any response chunk, it is sent once more without them.
 - A session can continue after a switch from a provider without call IDs. Its calls get an ID of the form `oms_call_<n>` in the request only.
 - Memory is sent as user messages. Recall for the current turn is placed before the last user message, so that the prompt cache of the older history stays valid. Only system instructions have the system role.
 

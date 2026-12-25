@@ -13,9 +13,8 @@ use oms_contracts::{
 };
 use oms_provider_support::{
     ReplayPayloadStore, extract_host_call_order, full_history_call_ids, join_instructions,
-    media::{resolve_and_encode_image_ref, validate_image_media_type},
-    order_tool_results, resolve_request_contributions, scrub_error_label, strip_leading_think_tags,
-    turn_local_position,
+    media::resolve_and_encode_image_ref, order_tool_results, resolve_request_contributions,
+    scrub_error_label, strip_leading_think_tags, turn_local_position,
 };
 pub use oms_provider_support::{
     encode_tool_outcome,
@@ -28,10 +27,13 @@ use serde_json::{Map, Value, json};
 
 use self::{prefix::PrefixDigest, reasoning_replay::StoredReasoning};
 use crate::{
-    config::{OpenRouterConfig, OpenRouterProviderPreferences, ProviderSort},
+    config::OpenRouterConfig,
     error::{MalformedCorrelationKind, OpenRouterError},
     model_rules::is_anthropic_model,
 };
+
+/// Maximum number of stop sequences accepted by `OpenRouter` Chat Completions.
+pub const MAX_OPENROUTER_STOP_SEQUENCES: usize = 4;
 
 mod prefix;
 mod reasoning_replay;
@@ -47,7 +49,7 @@ pub struct EncodeOptions<'a> {
     pub refused_reasoning: Option<&'a HashSet<BlobRef>>,
     /// Resolver for multimodal [`ContentBlock::ImageRef`] payloads.
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
-    /// Additive Wave 0 [`ModelRequestOptions`] (service tier, cache retention, sampling controls).
+    /// Additive [`ModelRequestOptions`] (service tier, cache retention, sampling controls).
     pub request_options: Option<&'a ModelRequestOptions>,
 }
 
@@ -352,26 +354,28 @@ pub fn encode_openrouter_request_with_options(
             body.insert("top_k".to_owned(), json!(top_k));
         }
         let stop_sequences = sampling.stop_sequences();
+        if stop_sequences.len() > MAX_OPENROUTER_STOP_SEQUENCES {
+            return Err(OpenRouterError::InvalidConfig(format!(
+                "OpenRouter accepts at most {MAX_OPENROUTER_STOP_SEQUENCES} stop sequences, got {}",
+                stop_sequences.len()
+            )));
+        }
         if !stop_sequences.is_empty() {
             body.insert("stop".to_owned(), json!(stop_sequences));
         }
     }
 
-    let service_tier_sort = options
+    if let Some(service_tier) = options
         .request_options
-        .and_then(|opts| service_tier_to_provider_sort(opts.service_tier));
-    let effective_provider_prefs = match (&config.provider_preferences, service_tier_sort) {
-        (Some(prefs), Some(sort)) => {
-            let mut merged = prefs.clone();
-            merged.sort = Some(sort);
-            Some(merged)
-        }
-        (Some(prefs), None) => Some(prefs.clone()),
-        (None, Some(sort)) => Some(OpenRouterProviderPreferences::default().with_sort(sort)),
-        (None, None) => None,
-    };
+        .and_then(|opts| encode_service_tier(opts.service_tier))
+    {
+        body.insert(
+            "service_tier".to_owned(),
+            Value::String(service_tier.to_owned()),
+        );
+    }
 
-    if let Some(ref prefs) = effective_provider_prefs {
+    if let Some(ref prefs) = config.provider_preferences {
         if !prefs.is_empty() {
             let prefs_val = serde_json::to_value(prefs)
                 .map_err(|error| OpenRouterError::Json(error.to_string()))?;
@@ -440,11 +444,12 @@ fn encode_openrouter_reasoning_field(config: &OpenRouterConfig, body: &mut Map<S
     }
 }
 
-const fn service_tier_to_provider_sort(service_tier: ServiceTier) -> Option<ProviderSort> {
+const fn encode_service_tier(service_tier: ServiceTier) -> Option<&'static str> {
     match service_tier {
         ServiceTier::Default => None,
-        ServiceTier::Fast | ServiceTier::UltraFast => Some(ProviderSort::Latency),
-        ServiceTier::Slow => Some(ProviderSort::Price),
+        ServiceTier::Fast => Some("priority"),
+        ServiceTier::UltraFast => Some("ultrafast"),
+        ServiceTier::Slow => Some("flex"),
     }
 }
 
@@ -587,7 +592,6 @@ fn encode_message_slice(
                 };
 
                 let mut parts: Vec<EncodedMessagePart> = Vec::new();
-                let mut has_images = false;
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
                 for block in &msg.content {
@@ -599,20 +603,18 @@ fn encode_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded_image = if let Some(resolver) = image_resolver {
-                                resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?
-                            } else {
-                                validate_image_media_type(media_type)?;
-                                return Err(OpenRouterError::ImageEncode(
-                                    ImageEncodeError::MissingPayload {
-                                        blob_ref: blob_ref.clone(),
-                                    },
+                            if let Some(resolver) = image_resolver {
+                                let encoded_image = resolve_and_encode_image_ref(
+                                    blob_ref, media_type, resolver, None,
+                                )?;
+                                parts.push(EncodedMessagePart::Image(
+                                    encoded_image.to_openai_chat_image_url_block(),
                                 ));
-                            };
-                            has_images = true;
-                            parts.push(EncodedMessagePart::Image(
-                                encoded_image.to_openai_chat_image_url_block(),
-                            ));
+                            } else {
+                                parts.push(EncodedMessagePart::Text(format!(
+                                    "[image_ref: {media_type} {blob_ref}]"
+                                )));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -637,7 +639,16 @@ fn encode_message_slice(
                 }
 
                 if !parts.is_empty() || inline_tool_results.is_empty() {
-                    let content = if has_images {
+                    let plain_text_segments: Option<Vec<&str>> = parts
+                        .iter()
+                        .map(|part| match part {
+                            EncodedMessagePart::Text(text) => Some(text.as_str()),
+                            EncodedMessagePart::Image(_) => None,
+                        })
+                        .collect();
+                    let content = if let Some(segments) = plain_text_segments {
+                        Value::String(segments.join("\n"))
+                    } else {
                         let wire_parts: Vec<Value> = parts
                             .into_iter()
                             .map(|part| match part {
@@ -649,15 +660,6 @@ fn encode_message_slice(
                             })
                             .collect();
                         Value::Array(wire_parts)
-                    } else {
-                        let text_segments: Vec<String> = parts
-                            .into_iter()
-                            .filter_map(|part| match part {
-                                EncodedMessagePart::Text(text) => Some(text),
-                                EncodedMessagePart::Image(_) => None,
-                            })
-                            .collect();
-                        Value::String(text_segments.join("\n"))
                     };
                     out_messages.push(json!({
                         "role": role_str,

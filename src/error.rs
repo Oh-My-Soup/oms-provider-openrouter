@@ -140,7 +140,8 @@ impl From<OpenRouterError> for SdkError {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
-                | ImageEncodeError::PayloadTooLarge { .. } => {
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. } => {
                     Self::InvalidArgument(err.to_string())
                 }
                 ImageEncodeError::DigestMismatch(_) => Self::Internal(err.to_string()),

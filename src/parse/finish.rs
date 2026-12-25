@@ -19,8 +19,8 @@ use tokio::sync::mpsc;
 use super::{
     OpenRouterCallCorrelation, OpenRouterReplayPayload, OpenRouterTurnOutcome, ParseContext,
     stream::{
-        OpenRouterStreamAccumulator, PendingToolCall, ReplyEnd, emit_text_delta,
-        emit_thinking_delta, send_event,
+        BodyParseError, OpenRouterStreamAccumulator, PendingToolCall, ReplyEnd, StreamEmitState,
+        emit_text_delta, emit_thinking_delta, ensure_acknowledged, send_event,
     },
 };
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
 /// completions can be discarded and retried without duplicating terminal events (`R9`, `R13`).
 pub(crate) struct PendingTurnOutcome {
     pub(crate) outcome: OpenRouterTurnOutcome,
-    pub(crate) emitted_any_delta: bool,
+    pub(crate) emit_state: StreamEmitState,
     pending_events: Vec<ProviderEvent>,
 }
 
@@ -56,29 +56,42 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<PendingTurnOutcome, OpenRouterError> {
+) -> Result<PendingTurnOutcome, BodyParseError> {
     let flushed = acc.think_splitter.finish();
     if !flushed.thinking_delta.is_empty() {
-        emit_thinking_delta(
+        if let Err(error) = emit_thinking_delta(
             &mut acc,
             ctx,
             &flushed.thinking_delta,
             event_tx,
             thinking_cb,
         )
-        .await?;
+        .await
+        {
+            return Err(BodyParseError {
+                error,
+                emit_state: acc.emit_state,
+            });
+        }
     }
     if !flushed.text_delta.is_empty() {
-        emit_text_delta(&mut acc, ctx, flushed.text_delta, event_tx).await?;
+        if let Err(error) = emit_text_delta(&mut acc, ctx, flushed.text_delta, event_tx).await {
+            return Err(BodyParseError {
+                error,
+                emit_state: acc.emit_state,
+            });
+        }
     }
 
-    let mut pending_events: Vec<ProviderEvent> = Vec::new();
-    if !acc.emit_state.is_acknowledged() {
-        pending_events.push(ProviderEvent::RequestAcknowledged {
-            response_id: acc.response_id.clone(),
-            acknowledged_at_unix_ms: ctx.now_unix_ms,
+    if let Err(error) = ensure_acknowledged(&mut acc, ctx, event_tx).await {
+        return Err(BodyParseError {
+            error,
+            emit_state: acc.emit_state,
         });
     }
+
+    let emit_state = acc.emit_state;
+    let mut pending_events: Vec<ProviderEvent> = Vec::new();
 
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
@@ -139,7 +152,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
                 keepalive_comments_seen: acc.keepalive_comments_seen,
                 replay_payload: None,
             },
-            emitted_any_delta: acc.emit_state.emitted_any_delta(),
+            emit_state,
             pending_events,
         });
     }
@@ -180,15 +193,19 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
                 keepalive_comments_seen: acc.keepalive_comments_seen,
                 replay_payload: None,
             },
-            emitted_any_delta: acc.emit_state.emitted_any_delta(),
+            emit_state,
             pending_events,
         });
     }
 
     // RFC-0001 B4: Validate the entire tool-call batch BEFORE emitting ANY
     // `ToolCallProposed` or `Completed` events.
-    validate_tool_call_batch(&acc.tool_calls)?;
-    reject_cut_off_call(&acc)?;
+    if let Err(error) = validate_tool_call_batch(&acc.tool_calls) {
+        return Err(BodyParseError { error, emit_state });
+    }
+    if let Err(error) = reject_cut_off_call(&acc) {
+        return Err(BodyParseError { error, emit_state });
+    }
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
     if !acc.reasoning_buf.is_empty() {
@@ -210,42 +227,51 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
             .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| OpenRouterError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                logical_call_ids: vec![pending.logical_call_id],
-                native_call_id: None,
-                detail: format!(
-                    "OpenRouter tool_call `{}` ({}) missing native id",
-                    scrub_error_label(&pending.tool_name),
-                    pending.logical_call_id
-                ),
+            .ok_or_else(|| BodyParseError {
+                error: OpenRouterError::MalformedNativeCorrelation {
+                    kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+                    logical_call_ids: vec![pending.logical_call_id],
+                    native_call_id: None,
+                    detail: format!(
+                        "OpenRouter tool_call `{}` ({}) missing native id",
+                        scrub_error_label(&pending.tool_name),
+                        pending.logical_call_id
+                    ),
+                },
+                emit_state,
             })?;
-        let provider_call_id = ProviderCallId::new(native_id_str).map_err(|error| {
-            OpenRouterError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                logical_call_ids: vec![pending.logical_call_id],
-                native_call_id: Some(scrub_error_label(native_id_str)),
-                detail: format!("invalid native tool_call id: {error}"),
-            }
-        })?;
+        let provider_call_id =
+            ProviderCallId::new(native_id_str).map_err(|error| BodyParseError {
+                error: OpenRouterError::MalformedNativeCorrelation {
+                    kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+                    logical_call_ids: vec![pending.logical_call_id],
+                    native_call_id: Some(scrub_error_label(native_id_str)),
+                    detail: format!("invalid native tool_call id: {error}"),
+                },
+                emit_state,
+            })?;
 
         if pending.tool_name.trim().is_empty() {
-            return Err(OpenRouterError::MalformedResponse(format!(
-                "OpenRouter tool_call ({}) missing function.name",
-                pending.logical_call_id
-            )));
+            return Err(BodyParseError {
+                error: OpenRouterError::MalformedResponse(format!(
+                    "OpenRouter tool_call ({}) missing function.name",
+                    pending.logical_call_id
+                )),
+                emit_state,
+            });
         }
 
         let raw_args = pending.arguments_buf.trim();
         let arguments_json: Value = if raw_args.is_empty() {
             json!({})
         } else {
-            serde_json::from_str(raw_args).map_err(|error| {
-                OpenRouterError::MalformedResponse(format!(
+            serde_json::from_str(raw_args).map_err(|error| BodyParseError {
+                error: OpenRouterError::MalformedResponse(format!(
                     "invalid JSON arguments for tool `{}` ({}): {error}",
                     scrub_error_label(&pending.tool_name),
                     pending.logical_call_id
-                ))
+                )),
+                emit_state,
             })?
         };
 
@@ -280,7 +306,8 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
         acc.response_model.as_deref(),
         &tool_calls,
         replay_store,
-    )?;
+    )
+    .map_err(|error| BodyParseError { error, emit_state })?;
     for att in &replay_attachments {
         pending_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
     }
@@ -309,7 +336,7 @@ pub(super) async fn finalize_openrouter_turn_uncommitted(
             keepalive_comments_seen: acc.keepalive_comments_seen,
             replay_payload,
         },
-        emitted_any_delta: acc.emit_state.emitted_any_delta(),
+        emit_state,
         pending_events,
     })
 }
